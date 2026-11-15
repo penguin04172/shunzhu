@@ -6,3 +6,4 @@ user.tsv
 # 訓練出的語言模型：含字幕統計，版權不明，不散布（見 README「語言模型」）
 /engine/data/bigram.tsv
 /engine/data/unigram.tsv
+/engine/data/shunzhu.dict

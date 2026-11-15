@@ -29,3 +29,8 @@
 | Rust crates（crossterm、flate2、bzip2、libbz2-rs-sys、zlib-rs 等） | 試打工具與訓練工具 | 皆為 MIT / Apache-2.0 / Zlib / bzip2 等寬鬆授權，見各 crate |
 
 fcitx5 addon（`shunzhu.so`）只連結 Rust 引擎與 fcitx5 函式庫；引擎本身沒有第三方 crate 相依。
+
+## 另外發布的開放詞彙模型
+
+GitHub Releases 的 `shunzhu-model-wiki-*.tar.gz` 只用中文維基百科與中文維基新聞訓練，
+以 CC BY-SA 4.0 釋出（其中 `shunzhu.dict` 另含小麥注音詞庫，保留其 MIT 聲明），詳見壓縮檔內的 `LICENSE.md`。

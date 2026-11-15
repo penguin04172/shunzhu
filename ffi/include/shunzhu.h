@@ -47,7 +47,8 @@ typedef enum {
 } ShunzhuSpanKind;
 
 /*
- * 建立引擎。dict 必填；bigram、unigram、user 可以是 NULL。
+ * 建立引擎。dict 必填，可以是二進位詞庫（shunzhu.dict，此時忽略 bigram、unigram）
+ * 或文字詞庫；bigram、unigram、user 可以是 NULL。
  * user 是使用者學習檔，不存在會自動建立。失敗回傳 NULL。
  */
 ShunzhuEngine *shunzhu_engine_new(const char *dict, const char *bigram,

@@ -14,10 +14,18 @@ sudo apt install build-essential cmake pkg-config git cargo rustc fcitx5 \
   libfcitx5core-dev libfcitx5utils-dev libfcitx5config-dev fcitx5-modules-dev
 ```
 
-編譯安裝（CMake 會用 Corrosion 自動編 Rust 引擎）：
+先下載開放詞彙模型（建議；沒有也能用，但選字準確率低很多）：
 
 ```bash
-cmake -S fcitx5 -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+curl -LO https://github.com/penguin04172/shunzhu/releases/download/model-wiki-20261101/shunzhu-model-wiki-20261101.tar.gz
+tar xzf shunzhu-model-wiki-20261101.tar.gz
+```
+
+編譯安裝（CMake 會用 Corrosion 自動編 Rust 引擎，並把詞庫和模型編成二進位詞庫 `shunzhu.dict`）：
+
+```bash
+cmake -S fcitx5 -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
+  -DSHUNZHU_MODEL_DIR=$PWD/shunzhu-model-wiki-20261101
 cmake --build build -j
 sudo cmake --install build
 ```
@@ -107,6 +115,14 @@ cargo run --release -p shunzhu-repl -- check engine/data/mcbopomofo.tsv third_pa
 
 ## 語言模型（bigram 與語料詞頻）
 
+### 開放詞彙模型（直接下載）
+
+[Releases](https://github.com/penguin04172/shunzhu/releases/tag/model-wiki-20261101) 提供只用維基百科與維基新聞訓練的模型，
+以 CC BY-SA 4.0 釋出、可自由散布：`shunzhu-model-wiki-20261101.tar.gz`，內含 `bigram.tsv`、`unigram.tsv`
+與編譯好的 `shunzhu.dict`。解壓縮後把檔案放進 `engine/data/`（試打工具）或用 `-DSHUNZHU_MODEL_DIR` 指給 CMake（fcitx5）。
+
+### 自己訓練
+
 `engine/data/bigram.tsv`（前詞<TAB>後詞<TAB>log10 P(後|前)）與 `engine/data/unigram.tsv`（詞<TAB>log10 P）
 由 `shunzhu-trainer` 從語料統計，試打工具存在就自動載入（`--no-bigram` 可關閉比較）。
 
@@ -145,12 +161,26 @@ cargo run --release -p shunzhu-trainer -- eval --bigram engine/data/bigram.tsv \
 |---|---|---|---|
 | 只有小麥詞頻 | 91.7% / 63.3% | 86.4% / 53.9% | — |
 | ＋ bigram ＋ 語料詞頻（全部 958 萬組） | 97.0% / 83.2% | 96.0% / 81.3% | 193 MB |
-| **預設：修剪到 200 萬組** | **96.8% / 82.2%** | **95.7% / 79.5%** | **40 MB** |
+| 修剪到 200 萬組（含字幕，僅個人使用） | 96.8% / 82.2% | 95.7% / 79.5% | 40 MB |
+| **開放模型：只用維基，200 萬組** | **94.2% / 70.5%** | **96.0% / 80.9%** | 40 MB |
 
 調參紀錄：λ=0.3、α=0.7、字幕權重 ×20 都是用測試集比較出來的；維基用越多，書面語越準、口語略降，6 億字是兩者平均最好的點。
+開放模型少了口語語料，口語整句正確率較低，書面語則和含字幕的版本相當。
 
-> `bigram.tsv` / `unigram.tsv` 不在 repo 裡：它們含字幕統計，版權不明，只適合個人使用。
-> 沒有這兩個檔也能用，只是選字只靠詞庫詞頻（準確率較低）。如果要散布模型，請只用維基語料訓練，並以 CC BY-SA 4.0 標註來源。
+> repo 裡不放任何模型檔：含字幕的版本版權不明，只適合個人使用；開放模型請從 Releases 下載。
+
+### 二進位詞庫（shunzhu.dict）
+
+文字檔載入要解析 200 萬行 bigram、建雜湊表（約 2 秒）。`shunzhu-compile` 事先把詞庫、語料詞頻與 bigram
+合併編成一個二進位檔：字串與排序好的索引表，載入時整檔讀進記憶體、驗證範圍後直接用二分搜尋，
+不建任何雜湊表。fcitx5 裡的載入時間從約 1.8 秒降到約 0.08 秒。
+
+```bash
+cargo run --release -p shunzhu-engine --bin shunzhu-compile -- --dict engine/data/mcbopomofo.tsv \
+  --bigram engine/data/bigram.tsv --unigram engine/data/unigram.tsv --out engine/data/shunzhu.dict
+```
+
+試打工具預設優先使用 `engine/data/shunzhu.dict`；fcitx5 建置時會自動產生並安裝它。格式說明在 `engine/src/bindict.rs`。
 
 ## 結構
 
@@ -158,7 +188,9 @@ cargo run --release -p shunzhu-trainer -- eval --bigram engine/data/bigram.tsv \
 engine/src/
   keymap.rs    標準排列
   syllable.rs  音節組合、正規化
-  dict.rs      基礎詞庫與 bigram
+  dict.rs      基礎詞庫與 bigram（文字檔／二進位兩種來源）
+  bindict.rs   二進位詞庫格式
+  bin/shunzhu-compile.rs  文字詞庫 → shunzhu.dict
   user.rs      使用者學習（含衰減、存檔）
   model.rs     分數計算
   decoder.rs   詞圖 + beam Viterbi、候選字
@@ -175,9 +207,9 @@ corpus/      訓練語料（不進版本控制）
 
 ## 下一步
 
-1. 詞庫改用二進位格式（mmap），縮短啟動時間（目前第一次切到順注約要 2 秒）
-2. 每個視窗各自一份組字狀態（目前共用一份，換視窗時會先送出）
-3. 設定介面、符號表、自訂詞彙匯入
+1. 每個視窗各自一份組字狀態（目前共用一份，換視窗時會先送出）
+2. 設定介面、符號表、自訂詞彙匯入
+3. 加入授權清楚的口語語料，提升開放模型的口語準確率
 
 ## 授權
 

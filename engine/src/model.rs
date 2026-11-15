@@ -12,6 +12,30 @@ const USER_ONLY_BASE: f64 = -7.0;
 pub const SAMPLE_DICT: &str = include_str!("../data/sample.tsv");
 pub const SAMPLE_BIGRAM: &str = include_str!("../data/sample_bigram.tsv");
 
+/// 語料詞頻的混合比例（用字幕測試集調出來的，見 trainer eval）
+pub const DEFAULT_UNIGRAM_ALPHA: f64 = 0.7;
+
+/// 載入詞庫：`dict` 是二進位詞庫（shunzhu.dict）就直接用，`bigram`、`unigram` 會被忽略
+/// （已經編進去了）；是文字檔就再依序混入語料詞頻與 bigram。
+pub fn load_dict(dict: &str, bigram: Option<&str>, unigram: Option<&str>) -> Result<Dict, String> {
+    let data = std::fs::read(dict).map_err(|e| format!("讀不到詞庫 {dict}：{e}"))?;
+    if Dict::is_binary(&data) {
+        return Dict::from_binary(data).map_err(|e| format!("{dict}：{e}"));
+    }
+    let text = String::from_utf8(data).map_err(|_| format!("{dict} 不是 UTF-8 文字檔"))?;
+    let mut d = Dict::new();
+    d.load_words(&text);
+    if let Some(p) = unigram {
+        let t = std::fs::read_to_string(p).map_err(|e| format!("讀不到 {p}：{e}"))?;
+        d.load_unigram(&t, DEFAULT_UNIGRAM_ALPHA);
+    }
+    if let Some(p) = bigram {
+        let t = std::fs::read_to_string(p).map_err(|e| format!("讀不到 {p}：{e}"))?;
+        d.load_bigrams(&t);
+    }
+    Ok(d)
+}
+
 #[derive(Clone, Debug)]
 pub struct Cand {
     pub word: String,
@@ -45,7 +69,7 @@ impl Model {
     }
 
     pub fn max_len(&self) -> usize {
-        self.dict.max_len.max(self.user.max_len)
+        self.dict.max_len().max(self.user.max_len)
     }
 
     pub fn is_syllable(&self, s: &str) -> bool {
@@ -61,10 +85,10 @@ impl Model {
         let mut out: Vec<Cand> = self
             .dict
             .lookup(key)
-            .iter()
+            .into_iter()
             .map(|(w, p)| Cand {
-                word: w.clone(),
-                base: *p as f64,
+                word: w.to_string(),
+                base: p as f64,
                 boost: self.boost(self.user.word_count(key, w)),
             })
             .collect();

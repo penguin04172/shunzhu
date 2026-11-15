@@ -3,13 +3,10 @@
 //! 每次改變狀態的呼叫後會更新一份「畫面快照」，C 端讀到的字串都指向快照裡的 CString，
 //! 下一次改變狀態的呼叫之前都有效。所有入口都用 catch_unwind 擋住 panic，不讓它跨過 FFI。
 
-use shunzhu_engine::{Composer, Dict, Key, Mode, Model, SpanKind, UserModel};
+use shunzhu_engine::{load_dict, Composer, Key, Mode, Model, SpanKind, UserModel};
 use std::ffi::{c_char, c_int, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
-
-/// 語料詞頻的混合比例（與試打工具相同）
-const UNIGRAM_ALPHA: f64 = 0.7;
 
 #[derive(Default)]
 struct Snapshot {
@@ -135,15 +132,9 @@ pub unsafe extern "C" fn shunzhu_engine_new(
 ) -> *mut ShunzhuEngine {
     guard(ptr::null_mut(), || {
         let Some(dict) = opt_path(dict) else { return ptr::null_mut() };
-        let Ok(text) = std::fs::read_to_string(&dict) else { return ptr::null_mut() };
-        let mut d = Dict::new();
-        d.load_words(&text);
-        if let Some(t) = opt_path(unigram).and_then(|p| std::fs::read_to_string(p).ok()) {
-            d.load_unigram(&t, UNIGRAM_ALPHA);
-        }
-        if let Some(t) = opt_path(bigram).and_then(|p| std::fs::read_to_string(p).ok()) {
-            d.load_bigrams(&t);
-        }
+        // 二進位詞庫（shunzhu.dict）會忽略 bigram、unigram；文字詞庫則一起載入
+        let (bigram, unigram) = (opt_path(bigram), opt_path(unigram));
+        let Ok(d) = load_dict(&dict, bigram.as_deref(), unigram.as_deref()) else { return ptr::null_mut() };
         let user_path = opt_path(user);
         let um = user_path
             .as_ref()
@@ -172,6 +163,12 @@ pub unsafe extern "C" fn shunzhu_engine_free(e: *mut ShunzhuEngine) {
 }
 
 macro_rules! engine_mut {
+    ($e:expr) => {
+        match $e.as_mut() {
+            Some(e) => e,
+            None => return,
+        }
+    };
     ($e:expr, $default:expr) => {
         match $e.as_mut() {
             Some(e) => e,
@@ -204,7 +201,7 @@ pub unsafe extern "C" fn shunzhu_engine_process_key(e: *mut ShunzhuEngine, kind:
 /// `e` 必須是有效的引擎指標。
 #[no_mangle]
 pub unsafe extern "C" fn shunzhu_engine_select_candidate(e: *mut ShunzhuEngine, index: usize) {
-    let e = engine_mut!(e, ());
+    let e = engine_mut!(e);
     guard((), || {
         if index < e.snap.cands.len() && index < 9 {
             e.key(Key::Char((b'1' + index as u8) as char));
@@ -216,7 +213,7 @@ pub unsafe extern "C" fn shunzhu_engine_select_candidate(e: *mut ShunzhuEngine, 
 /// `e` 必須是有效的引擎指標。
 #[no_mangle]
 pub unsafe extern "C" fn shunzhu_engine_flush(e: *mut ShunzhuEngine) {
-    let e = engine_mut!(e, ());
+    let e = engine_mut!(e);
     guard((), || {
         let t = e.composer.flush();
         e.commit.push_str(&t);
@@ -228,7 +225,7 @@ pub unsafe extern "C" fn shunzhu_engine_flush(e: *mut ShunzhuEngine) {
 /// `e` 必須是有效的引擎指標。
 #[no_mangle]
 pub unsafe extern "C" fn shunzhu_engine_reset(e: *mut ShunzhuEngine) {
-    let e = engine_mut!(e, ());
+    let e = engine_mut!(e);
     guard((), || {
         e.composer.clear();
         e.refresh();

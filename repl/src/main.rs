@@ -5,10 +5,11 @@
 //! 產生詞庫：  cargo run -p shunzhu-repl -- build-dict third_party/mcbopomofo engine/data/mcbopomofo.tsv
 //! 回歸測試：  cargo run -p shunzhu-repl -- check engine/data/mcbopomofo.tsv third_party/mcbopomofo/Postprocess.txt
 //! 匯入其他詞庫：cargo run -p shunzhu-repl -- import <來源檔> <輸出.tsv>
-//! 選項：      --dict 詞庫.tsv（預設 engine/data/mcbopomofo.tsv）  --sample（用內建小詞庫）
-//!             --bigram bigram.tsv（預設 engine/data/bigram.tsv，存在才載入）
-//!             --no-bigram（不載入 bigram 與語料詞頻 engine/data/unigram.tsv）
-//!             --user 使用者檔.tsv（預設 user.tsv）
+//! 選項：      --dict 詞庫（文字檔或 shunzhu.dict）
+//!               預設：有 engine/data/shunzhu.dict 就用它，否則用 engine/data/mcbopomofo.tsv
+//!                     加上存在的 engine/data/bigram.tsv、unigram.tsv
+//!             --bigram bigram.tsv  --no-bigram（文字詞庫時不載入 bigram 與語料詞頻）
+//!             --sample（用內建小詞庫）  --user 使用者檔.tsv（預設 user.tsv）
 
 mod dictgen;
 
@@ -18,16 +19,14 @@ use crossterm::{cursor, execute, queue, terminal};
 use std::error::Error;
 use std::fs;
 use std::io::{stdout, Write};
+use std::path::Path;
+use std::time::Instant;
 use shunzhu_engine::syllable::{is_bopomofo_char, normalize_reading};
-use shunzhu_engine::{Composer, Dict, Key, Mode, Model, SpanKind, UserModel};
+use shunzhu_engine::{load_dict, Composer, Key, Mode, Model, SpanKind, UserModel};
 
 type R<T> = Result<T, Box<dyn Error>>;
 
-const DEFAULT_DICT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../engine/data/mcbopomofo.tsv");
-const DEFAULT_BIGRAM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../engine/data/bigram.tsv");
-const DEFAULT_UNIGRAM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../engine/data/unigram.tsv");
-/// 語料詞頻的混合比例（用字幕測試集調出來的）
-const UNIGRAM_ALPHA: f64 = 0.7;
+const DATA_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../engine/data");
 
 struct Opts {
     dict: Option<String>,
@@ -68,28 +67,30 @@ fn main() -> R<()> {
         }
     }
     let user = fs::read_to_string(&o.user).map(|t| UserModel::parse(&t)).unwrap_or_default();
-    let dict_path = o.dict.clone().unwrap_or_else(|| DEFAULT_DICT.to_string());
     let model = if o.sample {
         Model::sample(user)
     } else {
-        let text = fs::read_to_string(&dict_path)
-            .map_err(|e| format!("讀不到詞庫 {dict_path}（{e}）；先執行 build-dict，或加 --sample 用內建小詞庫"))?;
-        let mut d = Dict::new();
-        d.load_words(&text);
-        if !o.no_bigram {
-            if let Ok(t) = fs::read_to_string(DEFAULT_UNIGRAM) {
-                d.load_unigram(&t, UNIGRAM_ALPHA);
-            }
-            match &o.bigram {
-                Some(b) => {
-                    d.load_bigrams(&fs::read_to_string(b)?);
-                }
-                None => {
-                    if let Ok(t) = fs::read_to_string(DEFAULT_BIGRAM) {
-                        d.load_bigrams(&t);
-                    }
-                }
-            }
+        let existing = |name: &str| {
+            let p = format!("{DATA_DIR}/{name}");
+            Path::new(&p).exists().then_some(p)
+        };
+        let compiled = existing("shunzhu.dict");
+        let use_compiled = o.dict.is_none() && o.bigram.is_none() && !o.no_bigram && compiled.is_some();
+        let dict_path = match (&o.dict, use_compiled) {
+            (Some(d), _) => d.clone(),
+            (None, true) => compiled.unwrap(),
+            (None, false) => format!("{DATA_DIR}/mcbopomofo.tsv"),
+        };
+        let (bigram, unigram) = if o.no_bigram {
+            (None, None)
+        } else {
+            (o.bigram.clone().or_else(|| existing("bigram.tsv")), existing("unigram.tsv"))
+        };
+        let start = Instant::now();
+        let d = load_dict(&dict_path, bigram.as_deref(), unigram.as_deref())
+            .map_err(|e| format!("{e}；先執行 build-dict，或加 --sample 用內建小詞庫"))?;
+        if o.keys.is_none() {
+            eprintln!("載入 {dict_path}（{:.2} 秒）", start.elapsed().as_secs_f64());
         }
         Model::new(d, user)
     };

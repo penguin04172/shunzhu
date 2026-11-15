@@ -30,8 +30,8 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(Corrosion)
 corrosion_import_crate(
     MANIFEST_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../Cargo.toml"
-    CRATES shunzhu-ffi
-    CRATE_TYPES staticlib
+    CRATES shunzhu-ffi shunzhu-engine
+    CRATE_TYPES staticlib bin
     PROFILE release
 )
 
@@ -46,13 +46,27 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/shunzhu-addon.conf"
         DESTINATION "${FCITX_INSTALL_PKGDATADIR}/addon" RENAME shunzhu.conf)
 install(FILES data/shunzhu.conf DESTINATION "${FCITX_INSTALL_PKGDATADIR}/inputmethod")
 
-# 詞庫與語言模型
+# 詞庫與語言模型：建置時編成二進位詞庫 shunzhu.dict（啟動快），只安裝這一個檔
 set(SHUNZHU_DATA "${CMAKE_CURRENT_SOURCE_DIR}/../engine/data")
-install(FILES "${SHUNZHU_DATA}/mcbopomofo.tsv" DESTINATION "${FCITX_INSTALL_PKGDATADIR}/shunzhu")
-foreach(f bigram.tsv unigram.tsv)
-    if(EXISTS "${SHUNZHU_DATA}/${f}")
-        install(FILES "${SHUNZHU_DATA}/${f}" DESTINATION "${FCITX_INSTALL_PKGDATADIR}/shunzhu")
+set(SHUNZHU_MODEL_DIR "${SHUNZHU_DATA}" CACHE PATH
+    "放 bigram.tsv、unigram.tsv 的目錄（例如解壓縮的開放模型）；沒有就只用詞庫詞頻")
+set(dict_inputs "${SHUNZHU_DATA}/mcbopomofo.tsv")
+set(compile_args --dict "${SHUNZHU_DATA}/mcbopomofo.tsv")
+foreach(f bigram unigram)
+    if(EXISTS "${SHUNZHU_MODEL_DIR}/${f}.tsv")
+        list(APPEND compile_args --${f} "${SHUNZHU_MODEL_DIR}/${f}.tsv")
+        list(APPEND dict_inputs "${SHUNZHU_MODEL_DIR}/${f}.tsv")
     else()
-        message(WARNING "沒有 ${f}，選字只會用詞庫詞頻（見 README 的「語言模型」）")
+        message(WARNING "${SHUNZHU_MODEL_DIR} 裡沒有 ${f}.tsv，選字準確率會比較低（見 README「語言模型」）")
     endif()
 endforeach()
+set(SHUNZHU_DICT "${CMAKE_CURRENT_BINARY_DIR}/shunzhu.dict")
+add_custom_command(
+    OUTPUT "${SHUNZHU_DICT}"
+    COMMAND shunzhu-compile ${compile_args} --out "${SHUNZHU_DICT}"
+    DEPENDS shunzhu-compile ${dict_inputs}
+    COMMENT "編譯二進位詞庫 shunzhu.dict"
+    VERBATIM
+)
+add_custom_target(shunzhu-dict ALL DEPENDS "${SHUNZHU_DICT}")
+install(FILES "${SHUNZHU_DICT}" DESTINATION "${FCITX_INSTALL_PKGDATADIR}/shunzhu")

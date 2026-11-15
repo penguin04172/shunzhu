@@ -82,14 +82,20 @@ bool Engine::ensureEngine() {
     if (loadFailed_) {
         return false;
     }
-    const auto dict = locateData("shunzhu/mcbopomofo.tsv");
+    // 優先用二進位詞庫（已含 bigram 與語料詞頻）；沒有才退回文字檔
+    auto dict = locateData("shunzhu/shunzhu.dict");
+    std::string bigram;
+    std::string unigram;
     if (dict.empty()) {
-        SHUNZHU_ERROR() << "找不到詞庫 shunzhu/mcbopomofo.tsv";
+        dict = locateData("shunzhu/mcbopomofo.tsv");
+        bigram = locateData("shunzhu/bigram.tsv");
+        unigram = locateData("shunzhu/unigram.tsv");
+    }
+    if (dict.empty()) {
+        SHUNZHU_ERROR() << "找不到詞庫 shunzhu/shunzhu.dict 或 shunzhu/mcbopomofo.tsv";
         loadFailed_ = true;
         return false;
     }
-    const auto bigram = locateData("shunzhu/bigram.tsv");
-    const auto unigram = locateData("shunzhu/unigram.tsv");
     const auto user = userDataDir() + "/shunzhu/user.tsv";
     const auto start = std::chrono::steady_clock::now();
     engine_ = shunzhu_engine_new(dict.c_str(), bigram.empty() ? nullptr : bigram.c_str(),
@@ -102,7 +108,7 @@ bool Engine::ensureEngine() {
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - start)
                         .count();
-    SHUNZHU_INFO() << "詞庫載入完成（" << ms << " ms），bigram：" << (bigram.empty() ? "無" : bigram);
+    SHUNZHU_INFO() << "詞庫載入完成（" << ms << " ms）：" << dict;
     return true;
 }
 
