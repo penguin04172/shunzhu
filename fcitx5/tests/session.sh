@@ -4,7 +4,8 @@ set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 LOG="$SHUNZHU_TMP/fcitx5.log"
 
-fcitx5 --disable=all --enable=keyboard,dbus,dbusfrontend,shunzhu --verbose='shunzhu=5' > "$LOG" 2>&1 &
+# FCITX5_CMD 可以換成 "flatpak run org.fcitx.Fcitx5" 測 Flatpak 版
+${FCITX5_CMD:-fcitx5} --disable=all --enable=keyboard,dbus,dbusfrontend,shunzhu --verbose=shunzhu=5 > "$LOG" 2>&1 &
 FCITX_PID=$!
 if ! gdbus wait --session --timeout 15 org.fcitx.Fcitx5; then
     echo "fcitx5 沒有啟動"; cat "$LOG"; exit 1

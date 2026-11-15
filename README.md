@@ -44,6 +44,28 @@ sudo cmake --install build
 
 使用者學習檔存在 `~/.local/share/fcitx5/shunzhu/user.tsv`（最多每 30 秒存一次，切換時一定存）。
 
+## 安裝到 Flatpak 版 fcitx5
+
+Flatpak 版 fcitx5（`org.fcitx.Fcitx5`）在沙盒裡，看不到裝在 `/usr` 的輸入法，要裝成 Flatpak 擴充套件。
+
+**建置單一檔案 bundle**（需要 `flatpak`、`flatpak-builder`；第一次會從 Flathub 下載 KDE SDK，數 GB）：
+
+```bash
+flatpak/build-bundle.sh public   # 公開版：自動下載開放詞彙模型 → shunzhu.flatpak
+flatpak/build-bundle.sh          # 個人版：用 engine/data/ 裡自己訓練的模型 → shunzhu-personal.flatpak（請勿散布）
+```
+
+**在要用的電腦上安裝**：
+
+```bash
+flatpak install --user shunzhu.flatpak
+flatpak kill org.fcitx.Fcitx5          # 之後重新登入或重新啟動 fcitx5
+flatpak run --command=fcitx5-config-qt org.fcitx.Fcitx5   # 加入「順注」
+```
+
+學習檔在 `~/.var/app/org.fcitx.Fcitx5/data/fcitx5/shunzhu/user.tsv`。
+測試：`fcitx5/tests/run-flatpak.sh` 會啟動已安裝的 Flatpak fcitx5 跑同樣 13 項打字測試（期間暫時移開你的設定與學習檔，結束後還原）。
+
 ## 試打
 
 ```bash

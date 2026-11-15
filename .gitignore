@@ -7,3 +7,6 @@ user.tsv
 /engine/data/bigram.tsv
 /engine/data/unigram.tsv
 /engine/data/shunzhu.dict
+/.flatpak-build
+/.flatpak-builder
+*.flatpak

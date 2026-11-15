@@ -1,0 +1,85 @@
+# 順注 Flatpak 擴充套件：個人版，使用自己訓練、放在 engine/data/ 的 bigram.tsv、unigram.tsv。
+# 含字幕統計的模型版權不明，這樣建出來的套件只供自己使用，請勿散布。
+# 公開版請用 org.fcitx.Fcitx5.Addon.Shunzhu.yaml（下載開放詞彙模型）。
+# 參考 Flathub 上的 org.fcitx.Fcitx5.Addon.Chewing。
+#
+# 在 repo 根目錄執行：
+#   flatpak-builder --user --install --install-deps-from=flathub --force-clean \
+#     .flatpak-build flatpak/org.fcitx.Fcitx5.Addon.Shunzhu.local.yaml
+app-id: org.fcitx.Fcitx5.Addon.Shunzhu
+branch: stable
+runtime: org.fcitx.Fcitx5
+runtime-version: stable
+sdk: org.kde.Sdk//6.11
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+build-extension: true
+separate-locales: false
+cleanup:
+  - /include
+  - '*.la'
+  - /lib/pkgconfig
+  - /lib/cmake
+  - /share/shunzhu-model
+build-options:
+  prefix: /app/addons/Shunzhu
+  prepend-pkg-config-path: /app/addons/Shunzhu/lib/pkgconfig
+  append-path: /usr/lib/sdk/rust-stable/bin
+  no-debuginfo: true
+  strip: true
+modules:
+  - name: corrosion
+    buildsystem: cmake-ninja
+    build-options:
+      env:
+        CARGO_HOME: /run/build/corrosion/cargo
+    cleanup:
+      - /app
+    config-opts:
+      - -DCORROSION_INSTALL_EXECUTABLE=OFF
+      - -DCORROSION_BUILD_TESTS=OFF
+      - -DCORROSION_DEV_MODE=OFF
+    sources:
+      - type: git
+        url: https://github.com/corrosion-rs/corrosion
+        tag: v0.6.1
+        commit: 1499b14e4906a2890f5cee1547c8848db261753d
+
+  # 自己訓練的模型，建置時編進 shunzhu.dict，之後刪掉
+  - name: shunzhu-model
+    buildsystem: simple
+    build-commands:
+      - install -Dm644 -t ${FLATPAK_DEST}/share/shunzhu-model bigram.tsv unigram.tsv
+    sources:
+      - type: file
+        path: ../engine/data/bigram.tsv
+      - type: file
+        path: ../engine/data/unigram.tsv
+
+  - name: shunzhu
+    buildsystem: cmake-ninja
+    subdir: fcitx5
+    config-opts:
+      - -DCMAKE_BUILD_TYPE=Release
+      - -DSHUNZHU_MODEL_DIR=/app/addons/Shunzhu/share/shunzhu-model
+    build-options:
+      env:
+        CARGO_HOME: /run/build/shunzhu/cargo
+        CARGO_NET_OFFLINE: 'true'
+    sources:
+      - type: dir
+        path: ..
+        skip:
+          - target
+          - corpus
+          - build
+          - .flatpak-build
+          - .flatpak-builder
+          - engine/data/bigram.tsv
+          - engine/data/unigram.tsv
+          - engine/data/shunzhu.dict
+      # Flatpak 建置沒有網路：只留不需要外部套件的 engine 與 ffi，
+      # 試打工具與訓練工具（需要 crossterm、bzip2 等）不參與建置
+      - type: shell
+        commands:
+          - sed -i 's/^members = .*/members = ["engine", "ffi"]/' Cargo.toml

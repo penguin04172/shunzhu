@@ -20,14 +20,17 @@ if(NOT FCITX_INSTALL_PKGDATADIR)
     set(FCITX_INSTALL_PKGDATADIR "${CMAKE_INSTALL_FULL_DATADIR}/fcitx5")
 endif()
 
-# 用 Corrosion 編 Rust 引擎（shunzhu-ffi 靜態庫）
-include(FetchContent)
-FetchContent_Declare(
-    Corrosion
-    GIT_REPOSITORY https://github.com/corrosion-rs/corrosion.git
-    GIT_TAG v0.5.2
-)
-FetchContent_MakeAvailable(Corrosion)
+# 用 Corrosion 編 Rust 引擎（shunzhu-ffi 靜態庫）：有裝就用（例如 Flatpak 建置，沒有網路），沒有才下載
+find_package(Corrosion QUIET)
+if(NOT Corrosion_FOUND)
+    include(FetchContent)
+    FetchContent_Declare(
+        Corrosion
+        GIT_REPOSITORY https://github.com/corrosion-rs/corrosion.git
+        GIT_TAG v0.5.2
+    )
+    FetchContent_MakeAvailable(Corrosion)
+endif()
 corrosion_import_crate(
     MANIFEST_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../Cargo.toml"
     CRATES shunzhu-ffi shunzhu-engine
