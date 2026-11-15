@@ -1,0 +1,9 @@
+[Addon]
+Name=Shunzhu
+Name[zh_TW]=順注
+Category=InputMethod
+Version=@PROJECT_VERSION@
+Library=shunzhu
+Type=SharedLibrary
+OnDemand=True
+Configurable=False

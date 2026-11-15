@@ -1,0 +1,809 @@
+//! 組字狀態機：處理按鍵、維護組字區、候選窗與學習。
+//!
+//! 設計重點：
+//! - 打錯的音節保留在組字區（Invalid），Backspace 會把它拆回注音讓你修改。
+//! - 使用者手動選的字永遠不會被自動改掉。
+//! - 只有游標前 `window` 個音節內可以被重算；更前面的字固定。
+//! - 要改掉前面已顯示的字，新整句分數必須高出 `margin`；被改的字會標示出來。
+//! - Ctrl+符號直接輸入全形符號。
+
+use crate::decoder::{self, Candidate, Fixed, Path, Segment, Slot};
+use crate::keymap;
+use crate::model::Model;
+use crate::syllable::{category, Cat, Syllable, TONE1};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    Char(char),
+    Space,
+    Enter,
+    Esc,
+    Backspace,
+    Delete,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Tab,
+    ToggleMode,
+    /// Ctrl + 字元（Shift 已套用，例如 Ctrl+Shift+; 是 Ctrl(':')）
+    Ctrl(char),
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct KeyResult {
+    /// false 代表輸入法不處理，按鍵應交給應用程式
+    pub handled: bool,
+    /// 要送給應用程式的文字
+    pub commit: Option<String>,
+}
+
+impl KeyResult {
+    fn handled() -> Self {
+        Self { handled: true, commit: None }
+    }
+    fn pass() -> Self {
+        Self::default()
+    }
+    fn commit(s: String) -> Self {
+        Self { handled: true, commit: Some(s) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Chinese,
+    English,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpanKind {
+    Normal,
+    UserPicked,
+    AutoChanged,
+    Invalid,
+    Literal,
+    Pending,
+}
+
+#[derive(Clone, Debug)]
+pub struct Span {
+    pub text: String,
+    pub kind: SpanKind,
+}
+
+#[derive(Clone, Debug)]
+pub struct Preedit {
+    pub spans: Vec<Span>,
+    /// 游標位置（以字元計）
+    pub cursor: usize,
+}
+
+impl Preedit {
+    pub fn text(&self) -> String {
+        self.spans.iter().map(|s| s.text.as_str()).collect()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CandidateView {
+    pub items: Vec<String>,
+    pub selected_in_page: usize,
+    pub page: usize,
+    pub pages: usize,
+}
+
+struct CandState {
+    list: Vec<Candidate>,
+    selected: usize,
+}
+
+pub struct Composer {
+    pub model: Model,
+    slots: Vec<Slot>,
+    cursor: usize,
+    pending: Syllable,
+    fixed: Vec<Fixed>,
+    path: Vec<Segment>,
+    auto_changed: Vec<bool>,
+    cands: Option<CandState>,
+    mode: Mode,
+    /// 給使用者看的提示訊息
+    pub status: Option<String>,
+    /// 修正窗口：游標前幾個音節內允許自動重算
+    pub window: usize,
+    /// 要改掉已顯示的字，整句分數至少要高出多少
+    pub margin: f64,
+    pub page_size: usize,
+}
+
+fn punct(c: char) -> Option<&'static str> {
+    Some(match c {
+        '<' => "，",
+        '>' => "。",
+        '?' => "？",
+        '!' => "！",
+        ':' => "：",
+        '"' => "；",
+        '\'' => "、",
+        '[' => "「",
+        ']' => "」",
+        '{' => "『",
+        '}' => "』",
+        '(' => "（",
+        ')' => "）",
+        '~' => "～",
+        _ => return None,
+    })
+}
+
+/// Ctrl+符號 → 全形符號。Shift 已套用在字元上，例如 Ctrl+Shift+1 會是 '!'。
+pub fn ctrl_symbol(c: char) -> Option<&'static str> {
+    Some(match c {
+        ',' => "，",
+        '.' => "。",
+        ';' => "；",
+        '\'' => "、",
+        '/' => "？",
+        '[' => "「",
+        ']' => "」",
+        '{' => "『",
+        '}' => "』",
+        ':' => "：",
+        '?' => "？",
+        '!' | '1' => "！",
+        '(' | '9' => "（",
+        ')' | '0' => "）",
+        '<' => "《",
+        '>' => "》",
+        '-' => "—",
+        '_' => "——",
+        '=' => "＝",
+        '+' => "＋",
+        '~' | '`' => "～",
+        '"' => "「",
+        '\\' => "＼",
+        '|' => "｜",
+        '@' | '2' => "＠",
+        '#' | '3' => "＃",
+        '$' | '4' => "＄",
+        '%' | '5' => "％",
+        '&' | '7' => "＆",
+        '*' | '8' => "＊",
+        '^' | '6' => "…",
+        _ => return None,
+    })
+}
+
+/// 在位置 p 插入（ins=true）或刪除（ins=false）一格後，調整舊的分段。
+fn shift_segments(segs: &[Segment], p: usize, ins: bool) -> Vec<Segment> {
+    segs.iter()
+        .filter_map(|s| {
+            if s.end() <= p {
+                Some(s.clone())
+            } else if ins && s.start >= p {
+                Some(Segment { start: s.start + 1, ..s.clone() })
+            } else if !ins && s.start > p {
+                Some(Segment { start: s.start - 1, ..s.clone() })
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn flush_run(user: &mut crate::user::UserModel, run: &mut Vec<(String, String)>) {
+    if (2..=4).contains(&run.len()) {
+        let reading = run.iter().map(|r| r.0.as_str()).collect::<Vec<_>>().join("-");
+        let word: String = run.iter().map(|r| r.1.as_str()).collect();
+        user.learn_word(&reading, &word, 1.0);
+    }
+    run.clear();
+}
+
+impl Composer {
+    pub fn new(model: Model) -> Self {
+        Self {
+            model,
+            slots: vec![],
+            cursor: 0,
+            pending: Syllable::default(),
+            fixed: vec![],
+            path: vec![],
+            auto_changed: vec![],
+            cands: None,
+            mode: Mode::Chinese,
+            status: None,
+            window: 4,
+            margin: 1.5,
+            page_size: 9,
+        }
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    pub fn is_composing(&self) -> bool {
+        !self.slots.is_empty() || !self.pending.is_empty()
+    }
+
+    pub fn process_key(&mut self, key: Key) -> KeyResult {
+        self.status = None;
+        if key == Key::ToggleMode {
+            let commit = if self.is_composing() { Some(self.force_commit()) } else { None };
+            self.mode = match self.mode {
+                Mode::Chinese => Mode::English,
+                Mode::English => Mode::Chinese,
+            };
+            return KeyResult { handled: true, commit };
+        }
+        if self.mode == Mode::English {
+            return KeyResult::pass();
+        }
+        if self.cands.is_some() {
+            return self.candidate_key(key);
+        }
+        let composing = self.is_composing();
+        let idle = self.pending.is_empty();
+        match key {
+            Key::Char(c) => self.on_char(c),
+            Key::Ctrl(c) => match ctrl_symbol(c) {
+                // 其他 Ctrl 組合（Ctrl+C、Ctrl+V…）一律交給應用程式
+                None => KeyResult::pass(),
+                Some(_) if !idle => KeyResult::handled(),
+                Some(p) => self.insert_symbol(p),
+            },
+            Key::Space => {
+                if !self.pending.is_empty() {
+                    self.type_symbol(TONE1);
+                    KeyResult::handled()
+                } else if !self.slots.is_empty() {
+                    self.open_candidates();
+                    KeyResult::handled()
+                } else {
+                    KeyResult::pass()
+                }
+            }
+            Key::Enter => {
+                if !self.pending.is_empty() {
+                    self.status = Some("注音還沒打完（缺聲調）".into());
+                    KeyResult::handled()
+                } else if self.slots.is_empty() {
+                    KeyResult::pass()
+                } else {
+                    self.commit()
+                }
+            }
+            Key::Esc => {
+                if !self.pending.is_empty() {
+                    self.pending = Syllable::default();
+                    KeyResult::handled()
+                } else if composing {
+                    self.clear();
+                    KeyResult::handled()
+                } else {
+                    KeyResult::pass()
+                }
+            }
+            _ if !composing => KeyResult::pass(),
+            Key::Backspace => {
+                self.backspace();
+                KeyResult::handled()
+            }
+            Key::Delete => {
+                if idle && self.cursor < self.slots.len() {
+                    self.remove_slot(self.cursor);
+                }
+                KeyResult::handled()
+            }
+            Key::Left => {
+                if idle && self.cursor > 0 {
+                    self.cursor -= 1;
+                }
+                KeyResult::handled()
+            }
+            Key::Right => {
+                if idle && self.cursor < self.slots.len() {
+                    self.cursor += 1;
+                }
+                KeyResult::handled()
+            }
+            Key::Home => {
+                if idle {
+                    self.cursor = 0;
+                }
+                KeyResult::handled()
+            }
+            Key::End => {
+                if idle {
+                    self.cursor = self.slots.len();
+                }
+                KeyResult::handled()
+            }
+            Key::Down => {
+                if idle {
+                    self.open_candidates();
+                }
+                KeyResult::handled()
+            }
+            _ => KeyResult::handled(),
+        }
+    }
+
+    fn on_char(&mut self, c: char) -> KeyResult {
+        if let Some(sym) = keymap::standard(c) {
+            if category(sym) == Some(Cat::Tone) && !self.pending.has_sound() {
+                return if self.is_composing() { KeyResult::handled() } else { KeyResult::pass() };
+            }
+            self.type_symbol(sym);
+            return KeyResult::handled();
+        }
+        if !self.pending.is_empty() {
+            return KeyResult::handled();
+        }
+        if let Some(p) = punct(c) {
+            return self.insert_symbol(p);
+        }
+        if self.is_composing() {
+            if c.is_ascii_graphic() {
+                self.insert_slot(Slot::Literal(c.to_string()));
+            }
+            KeyResult::handled()
+        } else {
+            KeyResult::pass()
+        }
+    }
+
+    /// 全形符號：組字區是空的就直接送出，否則放進組字區（並固定它前面的字）。
+    fn insert_symbol(&mut self, p: &str) -> KeyResult {
+        if self.slots.is_empty() {
+            return KeyResult::commit(p.to_string());
+        }
+        self.insert_slot(Slot::Literal(p.to_string()));
+        KeyResult::handled()
+    }
+
+    fn type_symbol(&mut self, sym: char) {
+        if self.pending.insert(sym) {
+            let r = self.pending.reading();
+            self.pending = Syllable::default();
+            let slot = if self.model.is_syllable(&r) {
+                Slot::Reading(r)
+            } else {
+                self.status = Some(format!("「{r}」不是有效的注音，已保留；按 Backspace 可以拆開修改"));
+                Slot::Invalid(r)
+            };
+            self.insert_slot(slot);
+        }
+    }
+
+    fn freeze(fixed: &mut Vec<Fixed>, s: &Segment) {
+        if !fixed.iter().any(|f| f.overlaps(s.start, s.end())) {
+            fixed.push(Fixed { start: s.start, len: s.len, word: s.word.clone(), user: s.user });
+        }
+    }
+
+    fn insert_slot(&mut self, slot: Slot) {
+        let p = self.cursor;
+        let literal = matches!(slot, Slot::Literal(_));
+        self.slots.insert(p, slot);
+        self.auto_changed.insert(p, false);
+        self.fixed.retain(|f| !(f.start < p && p < f.end()));
+        for f in &mut self.fixed {
+            if f.start >= p {
+                f.start += 1;
+            }
+        }
+        let old = shift_segments(&self.path, p, true);
+        self.cursor += 1;
+        if literal {
+            // 標點之前的內容全部固定
+            for s in old.iter().filter(|s| s.end() <= p) {
+                Self::freeze(&mut self.fixed, s);
+            }
+        }
+        self.recompute(p, old);
+    }
+
+    fn remove_slot(&mut self, p: usize) {
+        self.slots.remove(p);
+        self.auto_changed.remove(p);
+        self.fixed.retain(|f| !(f.start <= p && p < f.end()));
+        for f in &mut self.fixed {
+            if f.start > p {
+                f.start -= 1;
+            }
+        }
+        let old = shift_segments(&self.path, p, false);
+        if self.cursor > p {
+            self.cursor -= 1;
+        }
+        self.recompute(p, old);
+    }
+
+    fn backspace(&mut self) {
+        if !self.pending.is_empty() {
+            self.pending.pop();
+            return;
+        }
+        if self.cursor == 0 {
+            return;
+        }
+        let p = self.cursor - 1;
+        let reopen = match &self.slots[p] {
+            Slot::Invalid(r) => Some(Syllable::parse(r)),
+            _ => None,
+        };
+        self.remove_slot(p);
+        if let Some(mut s) = reopen {
+            // 打錯的音節拆回注音，只刪最後一個符號
+            s.pop();
+            self.pending = s;
+        }
+    }
+
+    fn decode_with(&self, fixed: &[Fixed]) -> Path {
+        decoder::decode(&self.slots, fixed, &self.model)
+            .or_else(|| {
+                let u: Vec<Fixed> = fixed.iter().filter(|f| f.user).cloned().collect();
+                decoder::decode(&self.slots, &u, &self.model)
+            })
+            .or_else(|| decoder::decode(&self.slots, &[], &self.model))
+            .unwrap_or(Path { segs: vec![], score: 0.0 })
+    }
+
+    /// 在位置 p 有變動後重新解碼，套用修正窗口與信心門檻。
+    fn recompute(&mut self, p: usize, old: Vec<Segment>) {
+        let boundary = p.saturating_sub(self.window);
+        for s in old.iter().filter(|s| s.end() <= boundary) {
+            Self::freeze(&mut self.fixed, s);
+        }
+        let n = self.slots.len();
+        let best = self.decode_with(&self.fixed);
+        let old_prefix: Vec<Segment> = old.iter().filter(|s| s.end() <= p).cloned().collect();
+        let old_text = decoder::per_slot_text(&old_prefix, n);
+        let new_text = decoder::per_slot_text(&best.segs, n);
+        // 跟剛打的音節連成同一個詞的字（例如 書入 + ㄈㄚˇ → 輸入法）屬於正常組詞，
+        // 不算「改前面的字」；只有其他位置被改才需要過門檻、並標示出來。
+        let anchor_lo = p.saturating_sub(1);
+        let local = |i: usize| {
+            best.segs.iter().any(|s| s.start <= i && i < s.end() && s.start <= p && anchor_lo < s.end())
+        };
+        let changed: Vec<usize> = (0..p.min(n))
+            .filter(|&i| !old_text[i].is_empty() && old_text[i] != new_text[i] && !local(i))
+            .collect();
+        if changed.is_empty() {
+            self.path = best.segs;
+            return;
+        }
+        // 對照組：凍結沒被組詞牽動的舊字，其餘照常解碼
+        let mut keep_fixed = self.fixed.clone();
+        for s in old_prefix.iter().filter(|s| !(s.start..s.end()).any(local)) {
+            Self::freeze(&mut keep_fixed, s);
+        }
+        if let Some(keep) = decoder::decode(&self.slots, &keep_fixed, &self.model) {
+            if best.score - keep.score < self.margin {
+                self.path = keep.segs;
+                return;
+            }
+        }
+        for &i in &changed {
+            self.auto_changed[i] = true;
+        }
+        self.path = best.segs;
+    }
+
+    fn open_candidates(&mut self) {
+        let n = self.slots.len();
+        if n == 0 {
+            return;
+        }
+        let p = if self.cursor >= n { n - 1 } else { self.cursor };
+        let list = decoder::candidates_at(&self.slots, p, &self.model);
+        if list.is_empty() {
+            self.status = Some("這個位置沒有候選字".into());
+            return;
+        }
+        let selected = self
+            .path
+            .iter()
+            .find(|s| s.start <= p && p < s.end())
+            .and_then(|c| list.iter().position(|x| x.start == c.start && x.len == c.len && x.word == c.word))
+            .unwrap_or(0);
+        self.cands = Some(CandState { list, selected });
+    }
+
+    fn candidate_key(&mut self, key: Key) -> KeyResult {
+        let ps = self.page_size;
+        let st = self.cands.as_mut().unwrap();
+        let len = st.list.len();
+        let pages = len.div_ceil(ps);
+        let page = st.selected / ps;
+        let mut chosen = None;
+        match key {
+            Key::Up => st.selected = (st.selected + len - 1) % len,
+            Key::Down => st.selected = (st.selected + 1) % len,
+            Key::Left | Key::PageUp => st.selected = ((page + pages - 1) % pages) * ps,
+            Key::Right | Key::PageDown | Key::Space | Key::Tab => st.selected = ((page + 1) % pages) * ps,
+            Key::Char(d @ '1'..='9') => {
+                let idx = page * ps + (d as usize - '1' as usize);
+                if idx < len {
+                    chosen = Some(st.list[idx].clone());
+                }
+            }
+            Key::Enter => chosen = Some(st.list[st.selected].clone()),
+            Key::Esc | Key::Backspace => self.cands = None,
+            _ => {}
+        }
+        if let Some(c) = chosen {
+            self.pick(c);
+        }
+        KeyResult::handled()
+    }
+
+    fn pick(&mut self, c: Candidate) {
+        self.cands = None;
+        let (s, e) = (c.start, c.start + c.len);
+        // 選字時，選字位置之前的字維持原樣
+        let prefix: Vec<Segment> = self.path.iter().filter(|x| x.end() <= s).cloned().collect();
+        self.fixed.retain(|f| !f.overlaps(s, e));
+        self.fixed.push(Fixed { start: s, len: c.len, word: c.word, user: true });
+        for x in &prefix {
+            Self::freeze(&mut self.fixed, x);
+        }
+        self.path = self.decode_with(&self.fixed).segs;
+        for i in s..e {
+            self.auto_changed[i] = false;
+        }
+    }
+
+    fn path_text(&self) -> String {
+        self.path.iter().map(|s| s.word.as_str()).collect()
+    }
+
+    fn commit(&mut self) -> KeyResult {
+        if self.slots.iter().any(|s| matches!(s, Slot::Invalid(_))) {
+            self.status = Some("還有打錯的注音（紅色），請修正或刪除後再送出".into());
+            return KeyResult::handled();
+        }
+        let text = self.path_text();
+        self.learn();
+        self.clear();
+        KeyResult::commit(text)
+    }
+
+    fn force_commit(&mut self) -> String {
+        let mut t = self.path_text();
+        t.push_str(&self.pending.reading());
+        self.learn();
+        self.clear();
+        t
+    }
+
+    /// 把組字區內容全部送出（例如切換視窗時），打錯的注音照原樣輸出。
+    pub fn flush(&mut self) -> String {
+        if self.is_composing() {
+            self.force_commit()
+        } else {
+            String::new()
+        }
+    }
+
+    /// 清空組字區，不送出、不學習。
+    pub fn clear(&mut self) {
+        self.slots.clear();
+        self.cursor = 0;
+        self.pending = Syllable::default();
+        self.fixed.clear();
+        self.path.clear();
+        self.auto_changed.clear();
+        self.cands = None;
+    }
+
+    /// 送出時學習：手動選的詞 +1，系統選而你接受的詞 +0.2；
+    /// 連續手動選的單字（2~4 字）會記成新詞。
+    fn learn(&mut self) {
+        let segs = self.path.clone();
+        let user = &mut self.model.user;
+        let mut prev: Option<(String, bool)> = None;
+        let mut run: Vec<(String, String)> = Vec::new();
+        for s in &segs {
+            match decoder::reading_key(&self.slots[s.start..s.end()]) {
+                Some(k) => {
+                    user.learn_word(&k, &s.word, if s.user { 1.0 } else { 0.2 });
+                    if let Some((pw, pu)) = &prev {
+                        user.learn_bigram(pw, &s.word, if *pu || s.user { 1.0 } else { 0.2 });
+                    }
+                    prev = Some((s.word.clone(), s.user));
+                    if s.user && s.len == 1 {
+                        run.push((k, s.word.clone()));
+                    } else {
+                        flush_run(user, &mut run);
+                    }
+                }
+                None => {
+                    prev = None;
+                    flush_run(user, &mut run);
+                }
+            }
+        }
+        flush_run(user, &mut run);
+    }
+
+    pub fn preedit(&self) -> Preedit {
+        let n = self.slots.len();
+        let texts = decoder::per_slot_text(&self.path, n);
+        let mut user = vec![false; n];
+        for s in &self.path {
+            if s.user {
+                for u in user.iter_mut().take(s.end().min(n)).skip(s.start) {
+                    *u = true;
+                }
+            }
+        }
+        let mut spans = Vec::new();
+        let mut cursor = 0;
+        let mut pos = 0;
+        for i in 0..=n {
+            if i == self.cursor {
+                if !self.pending.is_empty() {
+                    let t = self.pending.reading();
+                    pos += t.chars().count();
+                    spans.push(Span { text: t, kind: SpanKind::Pending });
+                }
+                cursor = pos;
+            }
+            if i == n {
+                break;
+            }
+            let kind = match &self.slots[i] {
+                Slot::Invalid(_) => SpanKind::Invalid,
+                Slot::Literal(_) => SpanKind::Literal,
+                _ if self.auto_changed[i] => SpanKind::AutoChanged,
+                _ if user[i] => SpanKind::UserPicked,
+                _ => SpanKind::Normal,
+            };
+            let text = if texts[i].is_empty() { self.slots[i].text().to_string() } else { texts[i].clone() };
+            pos += text.chars().count();
+            spans.push(Span { text, kind });
+        }
+        Preedit { spans, cursor }
+    }
+
+    pub fn candidates(&self) -> Option<CandidateView> {
+        let st = self.cands.as_ref()?;
+        let ps = self.page_size;
+        let page = st.selected / ps;
+        Some(CandidateView {
+            items: st.list.iter().skip(page * ps).take(ps).map(|c| c.word.clone()).collect(),
+            selected_in_page: st.selected % ps,
+            page,
+            pages: st.list.len().div_ceil(ps),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::user::UserModel;
+
+    fn fresh() -> Composer {
+        Composer::new(Model::sample(UserModel::new()))
+    }
+
+    fn typ(c: &mut Composer, s: &str) -> String {
+        let mut out = String::new();
+        for ch in s.chars() {
+            let k = if ch == ' ' { Key::Space } else { Key::Char(ch) };
+            if let Some(t) = c.process_key(k).commit {
+                out += &t;
+            }
+        }
+        out
+    }
+
+    fn pick_word(c: &mut Composer, word: &str) {
+        c.process_key(Key::Down);
+        for _ in 0..50 {
+            let v = c.candidates().expect("候選窗應該開著");
+            if let Some(i) = v.items.iter().position(|w| w == word) {
+                c.process_key(Key::Char((b'1' + i as u8) as char));
+                return;
+            }
+            c.process_key(Key::PageDown);
+        }
+        panic!("找不到候選字 {word}");
+    }
+
+    #[test]
+    fn sentence_decoding() {
+        let mut c = fresh();
+        typ(&mut c, "ji3vu;3fm4");
+        assert_eq!(c.preedit().text(), "我想去");
+        assert_eq!(c.process_key(Key::Enter).commit.as_deref(), Some("我想去"));
+    }
+
+    #[test]
+    fn extending_into_word_is_allowed() {
+        let mut c = fresh();
+        typ(&mut c, "rup wu0 ");
+        assert_eq!(c.preedit().text(), "今天");
+    }
+
+    #[test]
+    fn invalid_syllable_is_kept_and_editable() {
+        let mut c = fresh();
+        typ(&mut c, "1m4"); // ㄅㄩˋ 不存在
+        let p = c.preedit();
+        assert_eq!(p.text(), "ㄅㄩˋ");
+        assert_eq!(p.spans[0].kind, SpanKind::Invalid);
+        // 有錯字時 Enter 不送出
+        assert_eq!(c.process_key(Key::Enter).commit, None);
+        // Backspace 拆開、只刪聲調
+        c.process_key(Key::Backspace);
+        assert_eq!(c.preedit().text(), "ㄅㄩ");
+        assert_eq!(c.preedit().spans[0].kind, SpanKind::Pending);
+        c.process_key(Key::Backspace);
+        typ(&mut c, "j4");
+        assert_eq!(c.preedit().text(), "不");
+    }
+
+    #[test]
+    fn learns_after_one_pick() {
+        let mut c = fresh();
+        typ(&mut c, "g4");
+        assert_eq!(c.preedit().text(), "是");
+        pick_word(&mut c, "事");
+        assert_eq!(c.process_key(Key::Enter).commit.as_deref(), Some("事"));
+        typ(&mut c, "g4");
+        assert_eq!(c.preedit().text(), "事");
+    }
+
+    #[test]
+    fn user_pick_never_overridden() {
+        let mut c = fresh();
+        typ(&mut c, "ji3");
+        pick_word(&mut c, "我");
+        typ(&mut c, "g4");
+        pick_word(&mut c, "市");
+        typ(&mut c, "ji3vu;3fm4");
+        assert!(c.preedit().text().starts_with("我市"));
+    }
+
+    #[test]
+    fn chars_outside_window_are_frozen() {
+        let mut c = fresh();
+        c.window = 2;
+        typ(&mut c, "g4"); // 是
+        typ(&mut c, "ji3"); // 我
+        typ(&mut c, "vu;3fm4hk7"); // 想去 + 無效音節 ㄘㄜ˙? 只是拉長句子
+        let t = c.preedit().text();
+        assert!(t.starts_with("是我"), "{t}");
+    }
+
+    #[test]
+    fn ctrl_symbols() {
+        let mut c = fresh();
+        assert_eq!(c.process_key(Key::Ctrl(',')).commit.as_deref(), Some("，"));
+        assert_eq!(c.process_key(Key::Ctrl(':')).commit.as_deref(), Some("："));
+        // 不認得的 Ctrl 組合交給應用程式
+        assert!(!c.process_key(Key::Ctrl('c')).handled);
+        // 組字中：符號放進組字區
+        typ(&mut c, "ji3");
+        c.process_key(Key::Ctrl('.'));
+        assert_eq!(c.preedit().text(), "我。");
+        assert_eq!(c.process_key(Key::Enter).commit.as_deref(), Some("我。"));
+    }
+
+    #[test]
+    fn punctuation_commits_directly_when_empty() {
+        let mut c = fresh();
+        assert_eq!(c.process_key(Key::Char('<')).commit.as_deref(), Some("，"));
+    }
+}

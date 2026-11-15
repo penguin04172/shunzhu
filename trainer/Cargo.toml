@@ -1,0 +1,11 @@
+[package]
+name = "shunzhu-trainer"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/penguin04172/shunzhu"
+
+[dependencies]
+bzip2 = { version = "0.5", default-features = false, features = ["libbz2-rs-sys"] }
+flate2 = "1"
+shunzhu-engine = { path = "../engine" }

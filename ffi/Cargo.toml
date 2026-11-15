@@ -1,0 +1,12 @@
+[package]
+name = "shunzhu-ffi"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/penguin04172/shunzhu"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+shunzhu-engine = { path = "../engine" }
