@@ -91,15 +91,30 @@ impl Preedit {
 
 #[derive(Clone, Debug)]
 pub struct CandidateView {
+    /// 目前這一頁（收合時顯示的直式清單）
     pub items: Vec<String>,
+    /// 選中的是第幾列（收合時是頁內第幾個；展開時是欄內第幾列）
     pub selected_in_page: usize,
     pub page: usize,
     pub pages: usize,
+    /// 是否展開成多欄
+    pub expanded: bool,
+    /// 展開時的各欄（每欄一頁），沒展開時是空的
+    pub columns: Vec<Vec<String>>,
+    /// 展開時選中的是第幾欄
+    pub column: usize,
 }
+
+/// 按 → 展開時並排顯示幾頁
+pub const EXPAND_PAGES: usize = 4;
 
 struct CandState {
     list: Vec<Candidate>,
     selected: usize,
+    /// 正在選的字的位置；候選窗開著時游標放在這裡，讓應用程式把候選窗畫在這個字旁邊
+    anchor: usize,
+    /// 按 → 展開成多欄（每頁一欄，最多 EXPAND_PAGES 欄）
+    expanded: bool,
 }
 
 pub struct Composer {
@@ -515,7 +530,9 @@ impl Composer {
             .find(|s| s.start <= p && p < s.end())
             .and_then(|c| list.iter().position(|x| x.start == c.start && x.len == c.len && x.word == c.word))
             .unwrap_or(0);
-        self.cands = Some(CandState { list, selected });
+        // 候選窗對齊這個位置所屬詞的開頭（例如選「今天」時對齊「今」），換高亮時不會跳來跳去
+        let anchor = self.path.iter().find(|s| s.start <= p && p < s.end()).map_or(p, |s| s.start);
+        self.cands = Some(CandState { list, selected, anchor, expanded: false });
     }
 
     fn candidate_key(&mut self, key: Key) -> KeyResult {
@@ -525,18 +542,46 @@ impl Composer {
         let pages = len.div_ceil(ps);
         let page = st.selected / ps;
         let mut chosen = None;
+        // 直式候選窗，每頁一欄。收合時：↑↓ 一個一個移（到頭自動換頁），PageUp/PageDown/空白鍵 換頁，→ 展開。
+        // 展開時並排 EXPAND_PAGES 頁：↑↓ 在欄內移，←→ 換欄（最左欄按 ← 收合），PageUp/PageDown 一次跳一整排。
+        let step = if st.expanded { EXPAND_PAGES } else { 1 };
+        let block = page / EXPAND_PAGES * EXPAND_PAGES;
         match key {
             Key::Up => st.selected = (st.selected + len - 1) % len,
             Key::Down => st.selected = (st.selected + 1) % len,
-            Key::Left | Key::PageUp => st.selected = ((page + pages - 1) % pages) * ps,
-            Key::Right | Key::PageDown | Key::Space | Key::Tab => st.selected = ((page + 1) % pages) * ps,
+            Key::Right if !st.expanded => st.expanded = pages > 1,
+            Key::Right => {
+                if st.selected + ps < len {
+                    st.selected += ps;
+                } else if page + 1 < pages {
+                    // 下一欄比較短，沒有同一列就停在最後一個
+                    st.selected = len - 1;
+                }
+            }
+            Key::Left if st.expanded => {
+                if page == block {
+                    st.expanded = false;
+                } else {
+                    st.selected -= ps;
+                }
+            }
+            Key::PageDown | Key::Space | Key::Tab => {
+                let np = if page / step * step + step < pages { page / step * step + step } else { 0 };
+                st.selected = np * ps;
+            }
+            Key::PageUp => {
+                let cur = page / step * step;
+                let np = if cur >= step { cur - step } else { (pages - 1) / step * step };
+                st.selected = np * ps;
+            }
             Key::Char(d @ '1'..='9') => {
                 let idx = page * ps + (d as usize - '1' as usize);
-                if idx < len {
+                if idx < len && (d as usize - '1' as usize) < ps {
                     chosen = Some(st.list[idx].clone());
                 }
             }
             Key::Enter => chosen = Some(st.list[st.selected].clone()),
+            Key::Esc | Key::Backspace if st.expanded => st.expanded = false,
             Key::Esc | Key::Backspace => self.cands = None,
             _ => {}
         }
@@ -560,6 +605,8 @@ impl Composer {
         for i in s..e {
             self.auto_changed[i] = false;
         }
+        // 跟微軟注音一樣：選完游標移到這個詞後面，再按 ↓ 就是選下一個字
+        self.cursor = e.min(self.slots.len());
     }
 
     fn path_text(&self) -> String {
@@ -649,8 +696,10 @@ impl Composer {
         let mut spans = Vec::new();
         let mut cursor = 0;
         let mut pos = 0;
+        // 候選窗開著時，游標放在正在選的字前面（應用程式會把候選窗畫在游標位置）
+        let cursor_at = self.cands.as_ref().map_or(self.cursor, |c| c.anchor);
         for i in 0..=n {
-            if i == self.cursor {
+            if i == cursor_at {
                 if !self.pending.is_empty() {
                     let t = self.pending.reading();
                     pos += t.chars().count();
@@ -679,11 +728,18 @@ impl Composer {
         let st = self.cands.as_ref()?;
         let ps = self.page_size;
         let page = st.selected / ps;
+        let pages = st.list.len().div_ceil(ps);
+        let page_words = |p: usize| st.list.iter().skip(p * ps).take(ps).map(|c| c.word.clone()).collect::<Vec<_>>();
+        let block = page / EXPAND_PAGES * EXPAND_PAGES;
+        let columns = if st.expanded { (block..pages.min(block + EXPAND_PAGES)).map(page_words).collect() } else { vec![] };
         Some(CandidateView {
-            items: st.list.iter().skip(page * ps).take(ps).map(|c| c.word.clone()).collect(),
+            items: page_words(page),
             selected_in_page: st.selected % ps,
             page,
-            pages: st.list.len().div_ceil(ps),
+            pages,
+            expanded: st.expanded,
+            columns,
+            column: page - block,
         })
     }
 }
@@ -785,6 +841,75 @@ mod tests {
         typ(&mut c, "vu;3fm4hk7"); // 想去 + 無效音節 ㄘㄜ˙? 只是拉長句子
         let t = c.preedit().text();
         assert!(t.starts_with("是我"), "{t}");
+    }
+
+    #[test]
+    fn candidate_window_follows_char_and_cursor_moves_after_pick() {
+        let mut c = fresh();
+        typ(&mut c, "g4ji3vu;3"); // 是我想
+        c.process_key(Key::Home);
+        c.process_key(Key::Down);
+        // 候選窗開著時游標在正在選的字（第一個字）前面
+        assert_eq!(c.preedit().cursor, 0);
+        pick_word(&mut c, "事");
+        assert_eq!(c.preedit().text(), "事我想");
+        // 選完游標移到「事」後面，再按 ↓ 就是選「我」
+        assert_eq!(c.preedit().cursor, 1);
+        c.process_key(Key::Down);
+        assert_eq!(c.preedit().cursor, 1);
+        assert!(c.candidates().unwrap().items.contains(&"我".to_string()));
+    }
+
+    #[test]
+    fn expand_candidates_into_columns() {
+        let mut c = fresh();
+        c.page_size = 2; // ㄕˋ 有 7 個候選字 → 4 頁，方便測試
+        typ(&mut c, "g4");
+        c.process_key(Key::Down);
+        let v = c.candidates().unwrap();
+        assert!(!v.expanded && v.items.len() == 2 && v.pages == 4);
+        let all: Vec<String> = decoder::candidates_at(&c.slots, 0, &c.model).into_iter().map(|x| x.word).collect();
+        let first = v.selected_in_page;
+
+        // ↓ 在收合時一個一個移、到頁尾自動換頁
+        c.process_key(Key::Up);
+        c.process_key(Key::Down);
+        assert_eq!(c.candidates().unwrap().selected_in_page, first);
+
+        // → 展開成 4 欄（每欄一頁）
+        c.process_key(Key::Right);
+        let v = c.candidates().unwrap();
+        assert!(v.expanded);
+        assert_eq!(v.columns.len(), 4);
+        assert_eq!(v.columns.concat(), all);
+        assert_eq!(v.column, 0);
+
+        // 再 → 換到第 2 欄同一列，按 1 選這一欄的第 1 個
+        c.process_key(Key::Right);
+        assert_eq!(c.candidates().unwrap().column, 1);
+        c.process_key(Key::Left);
+        // 最左欄按 ← 收合
+        c.process_key(Key::Left);
+        assert!(!c.candidates().unwrap().expanded);
+        c.process_key(Key::Right);
+        c.process_key(Key::Right);
+        c.process_key(Key::Char('1'));
+        assert!(c.candidates().is_none());
+        assert_eq!(c.preedit().text(), all[2]);
+    }
+
+    #[test]
+    fn esc_collapses_then_closes() {
+        let mut c = fresh();
+        c.page_size = 2;
+        typ(&mut c, "g4");
+        c.process_key(Key::Down);
+        c.process_key(Key::Right);
+        c.process_key(Key::Esc);
+        assert!(!c.candidates().unwrap().expanded);
+        c.process_key(Key::Esc);
+        assert!(c.candidates().is_none());
+        assert_eq!(c.preedit().text(), "是");
     }
 
     #[test]

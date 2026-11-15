@@ -6,6 +6,7 @@
 
 #include <fcitx/addonfactory.h>
 #include <fcitx/addonmanager.h>
+#include <fcitx/candidatelist.h>
 #include <fcitx/inputmethodengine.h>
 #include <fcitx/instance.h>
 
@@ -34,6 +35,7 @@ private:
     void updateUI(fcitx::InputContext *ic);
     void flushTo(fcitx::InputContext *ic);
     void saveUser(bool force);
+    void appendExpandedRows(fcitx::CommonCandidateList &list);
 
     fcitx::Instance *instance_;
     ShunzhuEngine *engine_ = nullptr;

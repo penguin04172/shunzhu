@@ -4,7 +4,10 @@
 #include <string>
 #include <vector>
 
+#include <algorithm>
+
 #include <fcitx-utils/key.h>
+#include <fcitx-utils/utf8.h>
 #include <fcitx-utils/log.h>
 #if __has_include(<fcitx-utils/standardpaths.h>)
 #include <fcitx-utils/standardpaths.h>
@@ -32,8 +35,8 @@ constexpr auto kSaveInterval = std::chrono::seconds(30);
 
 class Candidate : public fcitx::CandidateWord {
 public:
-    Candidate(Engine *engine, size_t index, const char *text)
-        : fcitx::CandidateWord(fcitx::Text(text ? text : "")), engine_(engine), index_(index) {}
+    Candidate(Engine *engine, size_t index, fcitx::Text text)
+        : fcitx::CandidateWord(std::move(text)), engine_(engine), index_(index) {}
 
     void select(fcitx::InputContext *ic) const override { engine_->selectCandidate(ic, index_); }
 
@@ -285,23 +288,23 @@ void Engine::updateUI(fcitx::InputContext *ic) {
         }
     }
 
-    // 候選窗（引擎自己管換頁，這裡只畫目前這一頁）
+    // 候選窗：直式、不顯示頁碼（引擎自己管換頁，這裡只畫目前這一頁）。按 → 展開成 4 欄。
+    // 引擎在候選窗開著時把組字區游標放在正在選的字前面，應用程式會把候選窗畫在那個字旁邊。
     const size_t cands = shunzhu_engine_cand_count(engine_);
     if (cands > 0) {
         auto list = std::make_unique<fcitx::CommonCandidateList>();
         list->setLabels(std::vector<std::string>{"1", "2", "3", "4", "5", "6", "7", "8", "9"});
         list->setPageSize(9);
         list->setLayoutHint(fcitx::CandidateLayoutHint::Vertical);
-        for (size_t i = 0; i < cands; ++i) {
-            list->append(std::make_unique<Candidate>(this, i, shunzhu_engine_cand_text(engine_, i)));
+        if (shunzhu_engine_cand_expanded(engine_)) {
+            appendExpandedRows(*list);
+        } else {
+            for (size_t i = 0; i < cands; ++i) {
+                list->append(std::make_unique<Candidate>(this, i, fcitx::Text(shunzhu_engine_cand_text(engine_, i))));
+            }
         }
         list->setGlobalCursorIndex(static_cast<int>(shunzhu_engine_cand_selected(engine_)));
         panel.setCandidateList(std::move(list));
-        const size_t pages = shunzhu_engine_cand_pages(engine_);
-        if (pages > 1) {
-            panel.setAuxDown(fcitx::Text(std::to_string(shunzhu_engine_cand_page(engine_) + 1) + " / " +
-                                         std::to_string(pages)));
-        }
     }
 
     if (const char *status = shunzhu_engine_status(engine_)) {
@@ -310,6 +313,42 @@ void Engine::updateUI(fcitx::InputContext *ic) {
 
     ic->updatePreedit();
     ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
+}
+
+// 展開的多欄候選窗：fcitx5 的候選窗只能畫一串清單，所以每一列畫成一個候選項，
+// 列裡把各欄的字用全形空白對齊，選中的那格用【】框起來並加亮。點某一列 = 選目前欄的那一列。
+void Engine::appendExpandedRows(fcitx::CommonCandidateList &list) {
+    const size_t cols = shunzhu_engine_cand_columns(engine_);
+    const size_t selCol = shunzhu_engine_cand_column(engine_);
+    const size_t selRow = shunzhu_engine_cand_selected(engine_);
+    size_t rows = 0;
+    std::vector<size_t> width(cols, 1);
+    for (size_t c = 0; c < cols; ++c) {
+        const size_t n = shunzhu_engine_cand_column_len(engine_, c);
+        rows = std::max(rows, n);
+        for (size_t r = 0; r < n; ++r) {
+            width[c] = std::max(width[c], fcitx::utf8::length(std::string(shunzhu_engine_cand_cell(engine_, c, r))));
+        }
+    }
+    const std::string fullSpace = "　";
+    for (size_t r = 0; r < rows; ++r) {
+        fcitx::Text text;
+        for (size_t c = 0; c < cols; ++c) {
+            const char *cell = shunzhu_engine_cand_cell(engine_, c, r);
+            std::string word = cell ? cell : "";
+            std::string pad;
+            for (size_t i = fcitx::utf8::length(word); i < width[c]; ++i) {
+                pad += fullSpace;
+            }
+            const bool selected = c == selCol && r == selRow;
+            if (selected) {
+                text.append("【" + word + "】" + pad, fcitx::TextFormatFlag::HighLight);
+            } else {
+                text.append(fullSpace + word + fullSpace + pad);
+            }
+        }
+        list.append(std::make_unique<Candidate>(this, r, std::move(text)));
+    }
 }
 
 void Engine::saveUser(bool force) {

@@ -80,12 +80,24 @@ int shunzhu_engine_preedit_kind(const ShunzhuEngine *e, size_t i);
 /* 游標位置（UTF-8 位元組） */
 size_t shunzhu_engine_preedit_cursor(const ShunzhuEngine *e);
 
-/* 候選窗（目前頁）；沒開候選窗時 count 為 0 */
+/* 候選窗（目前頁，直式）；沒開候選窗時 count 為 0 */
 size_t shunzhu_engine_cand_count(const ShunzhuEngine *e);
 const char *shunzhu_engine_cand_text(const ShunzhuEngine *e, size_t i);
+/* 選中的是第幾列（收合時是頁內第幾個；展開時是欄內第幾列） */
 size_t shunzhu_engine_cand_selected(const ShunzhuEngine *e);
 size_t shunzhu_engine_cand_page(const ShunzhuEngine *e);
 size_t shunzhu_engine_cand_pages(const ShunzhuEngine *e);
+
+/*
+ * 按 → 展開成多欄（每欄一頁，最多 4 欄）。展開時用下列函式畫成表格；
+ * 數字鍵與 select_candidate 選的是目前欄（cand_column）裡的第幾列。
+ */
+int shunzhu_engine_cand_expanded(const ShunzhuEngine *e);
+size_t shunzhu_engine_cand_columns(const ShunzhuEngine *e);
+size_t shunzhu_engine_cand_column_len(const ShunzhuEngine *e, size_t col);
+/* 第 col 欄第 row 列的候選字；超出範圍回傳 NULL */
+const char *shunzhu_engine_cand_cell(const ShunzhuEngine *e, size_t col, size_t row);
+size_t shunzhu_engine_cand_column(const ShunzhuEngine *e);
 
 /* 提示訊息；沒有則回傳 NULL */
 const char *shunzhu_engine_status(const ShunzhuEngine *e);

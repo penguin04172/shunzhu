@@ -194,13 +194,42 @@ fn script(c: &mut Composer, keys: &str, user_path: &str) -> R<()> {
     println!("已送出：{committed}");
     println!("組字區：{}", plain_preedit(c));
     if let Some(v) = c.candidates() {
-        let items: Vec<String> = v.items.iter().enumerate().map(|(i, w)| format!("{}.{}", i + 1, w)).collect();
-        println!("候選窗：{}（第 {}/{} 頁）", items.join(" "), v.page + 1, v.pages);
+        println!("候選窗：{}", if v.expanded { "（展開）" } else { "" });
+        for row in candidate_rows(&v) {
+            let line: String = row.iter().map(|(cell, sel)| if *sel { format!("[{}]", cell.trim()) } else { cell.clone() }).collect();
+            println!("  {line}");
+        }
     }
     if let Some(s) = &c.status {
         println!("提示：{s}");
     }
     Ok(())
+}
+
+/// 候選窗的每一列：收合時一列一個字；展開時一列有各欄的字。回傳 (顯示文字, 是否選中)。
+fn candidate_rows(v: &shunzhu_engine::CandidateView) -> Vec<Vec<(String, bool)>> {
+    let width = |col: &Vec<String>| col.iter().map(|w| w.chars().count()).max().unwrap_or(1);
+    let pad = |w: &str, n: usize| format!("{w}{}", "\u{3000}".repeat(n.saturating_sub(w.chars().count())));
+    if !v.expanded {
+        let n = width(&v.items);
+        return v
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, w)| vec![(format!("{}. {}", i + 1, pad(w, n)), i == v.selected_in_page)])
+            .collect();
+    }
+    let rows = v.columns.iter().map(|c| c.len()).max().unwrap_or(0);
+    (0..rows)
+        .map(|r| {
+            let mut row = vec![(format!("{}. ", r + 1), false)];
+            for (ci, col) in v.columns.iter().enumerate() {
+                let cell = col.get(r).map(|w| pad(w, width(col))).unwrap_or_else(|| pad("", width(col)));
+                row.push((format!("{cell}\u{3000}"), ci == v.column && r == v.selected_in_page));
+            }
+            row
+        })
+        .collect()
 }
 
 // ---------- 互動模式 ----------
@@ -273,16 +302,18 @@ fn render(c: &Composer, committed: &str) -> R<()> {
     }
     queue!(out, Print("\r\n"))?;
     if let Some(v) = c.candidates() {
-        queue!(out, Print("候選窗："))?;
-        for (i, w) in v.items.iter().enumerate() {
-            let s = format!("{}.{} ", i + 1, w);
-            if i == v.selected_in_page {
-                queue!(out, Print(s.black().on_cyan()))?;
-            } else {
-                queue!(out, Print(s))?;
+        queue!(out, Print("候選窗：（→ 展開／← 收合）\r\n"))?;
+        for row in candidate_rows(&v) {
+            queue!(out, Print("  "))?;
+            for (cell, selected) in row {
+                if selected {
+                    queue!(out, Print(cell.black().on_cyan()))?;
+                } else {
+                    queue!(out, Print(cell))?;
+                }
             }
+            queue!(out, Print("\r\n"))?;
         }
-        queue!(out, Print(format!("（{}/{}）\r\n", v.page + 1, v.pages)))?;
     } else {
         queue!(out, Print("\r\n"))?;
     }

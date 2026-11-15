@@ -16,6 +16,9 @@ struct Snapshot {
     selected: usize,
     page: usize,
     pages: usize,
+    expanded: bool,
+    columns: Vec<Vec<CString>>,
+    column: usize,
     status: Option<CString>,
 }
 
@@ -72,12 +75,18 @@ impl ShunzhuEngine {
                 self.snap.selected = v.selected_in_page;
                 self.snap.page = v.page;
                 self.snap.pages = v.pages;
+                self.snap.expanded = v.expanded;
+                self.snap.columns = v.columns.iter().map(|col| col.iter().map(|w| cstring(w)).collect()).collect();
+                self.snap.column = v.column;
             }
             None => {
                 self.snap.cands.clear();
                 self.snap.selected = 0;
                 self.snap.page = 0;
                 self.snap.pages = 0;
+                self.snap.expanded = false;
+                self.snap.columns.clear();
+                self.snap.column = 0;
             }
         }
         self.snap.status = self.composer.status.as_deref().map(cstring);
@@ -323,6 +332,46 @@ pub unsafe extern "C" fn shunzhu_engine_cand_page(e: *const ShunzhuEngine) -> us
 #[no_mangle]
 pub unsafe extern "C" fn shunzhu_engine_cand_pages(e: *const ShunzhuEngine) -> usize {
     engine_ref!(e, 0).snap.pages
+}
+
+/// # Safety
+/// `e` 必須是有效的引擎指標。
+#[no_mangle]
+pub unsafe extern "C" fn shunzhu_engine_cand_expanded(e: *const ShunzhuEngine) -> c_int {
+    engine_ref!(e, 0).snap.expanded as c_int
+}
+
+/// # Safety
+/// `e` 必須是有效的引擎指標。
+#[no_mangle]
+pub unsafe extern "C" fn shunzhu_engine_cand_columns(e: *const ShunzhuEngine) -> usize {
+    engine_ref!(e, 0).snap.columns.len()
+}
+
+/// # Safety
+/// `e` 必須是有效的引擎指標。
+#[no_mangle]
+pub unsafe extern "C" fn shunzhu_engine_cand_column_len(e: *const ShunzhuEngine, col: usize) -> usize {
+    engine_ref!(e, 0).snap.columns.get(col).map_or(0, |c| c.len())
+}
+
+/// # Safety
+/// `e` 必須是有效的引擎指標。
+#[no_mangle]
+pub unsafe extern "C" fn shunzhu_engine_cand_cell(e: *const ShunzhuEngine, col: usize, row: usize) -> *const c_char {
+    engine_ref!(e, ptr::null())
+        .snap
+        .columns
+        .get(col)
+        .and_then(|c| c.get(row))
+        .map_or(ptr::null(), |s| s.as_ptr())
+}
+
+/// # Safety
+/// `e` 必須是有效的引擎指標。
+#[no_mangle]
+pub unsafe extern "C" fn shunzhu_engine_cand_column(e: *const ShunzhuEngine) -> usize {
+    engine_ref!(e, 0).snap.column
 }
 
 /// # Safety

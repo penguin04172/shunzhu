@@ -16,13 +16,16 @@ CTRL = 1 << 2
 bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
 commits = []
 preedit = [""]
+# 組字區游標（UTF-8 位元組）
+preedit_cursor = [0]
 
 
 def on_signal(_conn, _sender, _path, _iface, name, params, *_):
     if name == "CommitString":
         commits.append(params.unpack()[0])
     elif name == "UpdateFormattedPreedit":
-        segs, _cursor = params.unpack()
+        segs, cursor = params.unpack()
+        preedit_cursor[0] = cursor
         preedit[0] = "".join(s for s, _ in segs)
 
 
@@ -107,6 +110,39 @@ check("候選窗選第 2 個", picked, lambda s: len(s) == 1 and s != "是")
 typ("g4")
 key(ENTER)
 check("選過一次就記住", take(), picked)
+
+HOME = 0xFF50
+typ("g4ji3")
+key(HOME)
+key(DOWN)
+check("候選窗開著時游標在正在選的字前面", preedit_cursor[0], 0)
+key(ord("1"))
+after = preedit_cursor[0]
+check("選完字游標移到詞後面", after, lambda c: c > 0)
+key(DOWN)
+check("再按 ↓ 從游標處選下一個字", preedit_cursor[0], after)
+key(0xFF1B)  # Esc 關候選窗
+key(ENTER)
+take()
+
+# 展開候選窗：→ 展開成 4 欄、再 → 到第 2 欄，按 1 = 第 2 頁第 1 個（跟 PageDown 再按 1 一樣）
+RIGHT, LEFT, PAGEDOWN, ESC = 0xFF53, 0xFF51, 0xFF56, 0xFF1B
+
+
+def pick_with(keys):
+    typ("g4")
+    key(DOWN)
+    for k in keys:
+        key(k)
+    result = preedit[0]
+    key(ESC)  # 清掉組字區（不送出、不學習）
+    take()
+    return result
+
+
+via_page = pick_with([PAGEDOWN, ord("1")])
+check("展開後 → 換欄選字", pick_with([RIGHT, RIGHT, ord("1")]), lambda s: s == via_page and s != "")
+check("最左欄按 ← 收合", pick_with([RIGHT, LEFT, ord("2")]), pick_with([ord("2")]))
 
 typ("1m4")
 check("打錯的注音留在組字區", preedit[0], "ㄅㄩˋ")
