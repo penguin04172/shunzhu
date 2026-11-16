@@ -2,6 +2,7 @@
 #pragma once
 
 #include <chrono>
+#include <memory>
 #include <string>
 
 #include <fcitx/addonfactory.h>
@@ -36,12 +37,15 @@ private:
     void flushTo(fcitx::InputContext *ic);
     void saveUser(bool force);
     void appendExpandedRows(fcitx::CommonCandidateList &list);
+    void onShift(fcitx::KeyEvent &event);
 
     fcitx::Instance *instance_;
     ShunzhuEngine *engine_ = nullptr;
     bool loadFailed_ = false;
     // 只有「單獨按放 Shift」才切換中英
     bool shiftAlone_ = false;
+    std::chrono::steady_clock::time_point shiftPressed_;
+    std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>> shiftWatcher_;
     std::chrono::steady_clock::time_point lastSave_;
 };
 

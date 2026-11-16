@@ -32,6 +32,8 @@ FCITX_DEFINE_LOG_CATEGORY(shunzhu_log, "shunzhu");
 
 // 使用者學習檔最多隔多久存一次
 constexpr auto kSaveInterval = std::chrono::seconds(30);
+// 按住 Shift 超過這麼久才放開不算「單獨按放」，不切換中英
+constexpr auto kShiftTapTimeout = std::chrono::milliseconds(800);
 
 class Candidate : public fcitx::CandidateWord {
 public:
@@ -69,7 +71,43 @@ std::string userDataDir() {
 } // namespace
 
 Engine::Engine(fcitx::Instance *instance)
-    : instance_(instance), lastSave_(std::chrono::steady_clock::now()) {}
+    : instance_(instance), lastSave_(std::chrono::steady_clock::now()) {
+    // fcitx5 預設的 Shift 熱鍵（暫時切到第一個輸入法）在輸入法之前處理，會把順注整個切走、
+    // 組字區被迫送出。所以在更早的階段自己接手「單獨按放 Shift」，改成順注內部的中英切換。
+    shiftWatcher_ = instance_->watchEvent(
+        fcitx::EventType::InputContextKeyEvent, fcitx::EventWatcherPhase::PreInputMethod,
+        [this](fcitx::Event &e) { onShift(static_cast<fcitx::KeyEvent &>(e)); });
+}
+
+void Engine::onShift(fcitx::KeyEvent &event) {
+    auto *ic = event.inputContext();
+    if (instance_->inputMethod(ic) != "shunzhu") {
+        shiftAlone_ = false;
+        return;
+    }
+    const auto key = event.key();
+    const bool isShift = key.sym() == FcitxKey_Shift_L || key.sym() == FcitxKey_Shift_R;
+    if (!isShift) {
+        if (!event.isRelease()) {
+            shiftAlone_ = false;
+        }
+        return;
+    }
+    if (!event.isRelease()) {
+        const auto states = key.states();
+        shiftAlone_ = !states.test(fcitx::KeyState::Ctrl) && !states.test(fcitx::KeyState::Alt) &&
+                      !states.test(fcitx::KeyState::Super);
+        shiftPressed_ = std::chrono::steady_clock::now();
+    } else if (shiftAlone_ && std::chrono::steady_clock::now() - shiftPressed_ < kShiftTapTimeout &&
+               ensureEngine()) {
+        shiftAlone_ = false;
+        shunzhu_engine_process_key(engine_, SHUNZHU_KEY_TOGGLE_MODE, 0);
+        commitAndUpdate(ic);
+        instance_->showInputMethodInformation(ic);
+    }
+    // 不交給 fcitx5 的熱鍵和輸入法，但照樣送到應用程式
+    event.filter();
+}
 
 Engine::~Engine() {
     if (engine_) {
@@ -128,20 +166,8 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &, fcitx::KeyEvent &event) {
     const auto key = event.key();
     const auto sym = key.sym();
     const auto states = key.states();
-    const bool isShift = sym == FcitxKey_Shift_L || sym == FcitxKey_Shift_R;
-
-    if (event.isRelease()) {
-        if (isShift && shiftAlone_) {
-            shiftAlone_ = false;
-            shunzhu_engine_process_key(engine_, SHUNZHU_KEY_TOGGLE_MODE, 0);
-            commitAndUpdate(ic);
-            instance_->showInputMethodInformation(ic);
-        }
-        return;
-    }
-    shiftAlone_ = isShift && !states.test(fcitx::KeyState::Ctrl) &&
-                  !states.test(fcitx::KeyState::Alt) && !states.test(fcitx::KeyState::Super);
-    if (isShift) {
+    // 單獨按放 Shift 的中英切換在 onShift 處理
+    if (event.isRelease() || key.isModifier()) {
         return;
     }
     if (states.test(fcitx::KeyState::Alt) || states.test(fcitx::KeyState::Super)) {

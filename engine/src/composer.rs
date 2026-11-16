@@ -1,11 +1,13 @@
 //! 組字狀態機：處理按鍵、維護組字區、候選窗與學習。
 //!
 //! 設計重點：
-//! - 打錯的音節保留在組字區（Invalid），Backspace 會把它拆回注音讓你修改。
+//! - 打錯的音節保留在組字區（Invalid），Backspace 會把它拆回注音讓你修改；
+//!   游標在它前面重打，新音節會直接取代它。
 //! - 使用者手動選的字永遠不會被自動改掉。
 //! - 只有游標前 `window` 個音節內可以被重算；更前面的字固定。
 //! - 要改掉前面已顯示的字，新整句分數必須高出 `margin`；被改的字會標示出來。
-//! - Ctrl+符號直接輸入全形符號。
+//! - Ctrl+符號、Shift+標點輸入全形符號，先放進組字區，按 ↓ 可換成同組的其他符號。
+//! - Shift 切換中英不送出組字區；英文模式打的字接在組字區裡。
 
 use crate::decoder::{self, Candidate, Fixed, Path, Segment, Slot};
 use crate::keymap;
@@ -126,6 +128,8 @@ pub struct Composer {
     path: Vec<Segment>,
     auto_changed: Vec<bool>,
     cands: Option<CandState>,
+    /// 正在打的注音完成後要取代游標後面那個打錯的音節
+    replace: bool,
     mode: Mode,
     /// 給使用者看的提示訊息
     pub status: Option<String>,
@@ -194,6 +198,27 @@ pub fn ctrl_symbol(c: char) -> Option<&'static str> {
     })
 }
 
+/// 全形符號的變體：符號在組字區時按 ↓ 可以換成同一組的其他符號。
+const SYMBOL_GROUPS: &[&[&str]] = &[
+    &["，", "、", "；", "：", "﹐", "﹑", "﹔", "﹕"],
+    &["。", "．", "…", "‥", "・", "‧", "﹒"],
+    &["？", "！", "﹖", "﹗", "‼", "⁇", "⁉"],
+    &["「", "」", "『", "』", "“", "”", "‘", "’", "〝", "〞", "﹁", "﹂", "﹃", "﹄"],
+    &["（", "）", "《", "》", "〈", "〉", "【", "】", "〔", "〕", "［", "］", "｛", "｝", "﹙", "﹚"],
+    &["—", "——", "～", "－", "─", "＿", "﹏"],
+    &["＝", "＋", "－", "×", "÷", "±", "≠", "≒", "≦", "≧", "＜", "＞", "∞"],
+    &["＄", "￥", "￡", "€", "￠"],
+    &["％", "‰", "℃", "℉", "°"],
+    &["＊", "※", "☆", "★", "○", "●", "◎", "◇", "◆", "□", "■", "△", "▲"],
+    &["＼", "／", "｜", "∕", "∣"],
+    &["＠", "＃", "＆", "§"],
+];
+
+/// 符號 s 所屬的變體組（第一個出現的組）。
+pub fn symbol_variants(s: &str) -> Option<&'static [&'static str]> {
+    SYMBOL_GROUPS.iter().copied().find(|g| g.contains(&s))
+}
+
 /// 在位置 p 插入（ins=true）或刪除（ins=false）一格後，調整舊的分段。
 fn shift_segments(segs: &[Segment], p: usize, ins: bool) -> Vec<Segment> {
     segs.iter()
@@ -231,6 +256,7 @@ impl Composer {
             path: vec![],
             auto_changed: vec![],
             cands: None,
+            replace: false,
             mode: Mode::Chinese,
             status: None,
             window: 4,
@@ -250,18 +276,41 @@ impl Composer {
     pub fn process_key(&mut self, key: Key) -> KeyResult {
         self.status = None;
         if key == Key::ToggleMode {
-            let commit = if self.is_composing() { Some(self.force_commit()) } else { None };
+            // 切換中英不送出組字區：沒打完的注音先留成待修改的音節，候選字照樣保留
+            if !self.pending.is_empty() {
+                let r = self.pending.reading();
+                self.pending = Syllable::default();
+                if std::mem::take(&mut self.replace) {
+                    self.remove_slot(self.cursor);
+                }
+                self.insert_slot(Slot::Invalid(r));
+            }
             self.mode = match self.mode {
                 Mode::Chinese => Mode::English,
                 Mode::English => Mode::Chinese,
             };
-            return KeyResult { handled: true, commit };
-        }
-        if self.mode == Mode::English {
-            return KeyResult::pass();
+            return KeyResult::handled();
         }
         if self.cands.is_some() {
             return self.candidate_key(key);
+        }
+        if self.mode == Mode::English {
+            // 英文模式：沒在組字就交給應用程式；組字中打的英文放進組字區，跟中文一起送出
+            if !self.is_composing() {
+                return KeyResult::pass();
+            }
+            match key {
+                Key::Char(c) if c.is_ascii_graphic() => {
+                    self.insert_slot(Slot::Literal(c.to_string()));
+                    return KeyResult::handled();
+                }
+                Key::Space => {
+                    self.insert_slot(Slot::Literal(" ".into()));
+                    return KeyResult::handled();
+                }
+                Key::Char(_) | Key::Ctrl(_) => return KeyResult::pass(),
+                _ => {}
+            }
         }
         let composing = self.is_composing();
         let idle = self.pending.is_empty();
@@ -297,6 +346,7 @@ impl Composer {
             Key::Esc => {
                 if !self.pending.is_empty() {
                     self.pending = Syllable::default();
+                    self.replace = false;
                     KeyResult::handled()
                 } else if composing {
                     self.clear();
@@ -374,19 +424,27 @@ impl Composer {
         }
     }
 
-    /// 全形符號：組字區是空的就直接送出，否則放進組字區（並固定它前面的字）。
+    /// 全形符號一律放進組字區（並固定它前面的字），按 ↓ 可以換成其他變體，Enter 送出。
     fn insert_symbol(&mut self, p: &str) -> KeyResult {
-        if self.slots.is_empty() {
-            return KeyResult::commit(p.to_string());
-        }
         self.insert_slot(Slot::Literal(p.to_string()));
         KeyResult::handled()
     }
 
+    /// 游標正好在打錯的音節前面時開始打注音，打完的新音節會取代那個打錯的音節。
+    fn replacing(&self) -> bool {
+        self.replace && !self.pending.is_empty()
+    }
+
     fn type_symbol(&mut self, sym: char) {
+        if self.pending.is_empty() {
+            self.replace = matches!(self.slots.get(self.cursor), Some(Slot::Invalid(_)));
+        }
         if self.pending.insert(sym) {
             let r = self.pending.reading();
             self.pending = Syllable::default();
+            if std::mem::take(&mut self.replace) {
+                self.remove_slot(self.cursor);
+            }
             let slot = if self.model.is_syllable(&r) {
                 Slot::Reading(r)
             } else {
@@ -444,6 +502,9 @@ impl Composer {
     fn backspace(&mut self) {
         if !self.pending.is_empty() {
             self.pending.pop();
+            if self.pending.is_empty() {
+                self.replace = false;
+            }
             return;
         }
         if self.cursor == 0 {
@@ -519,6 +580,17 @@ impl Composer {
             return;
         }
         let p = if self.cursor >= n { n - 1 } else { self.cursor };
+        if let Slot::Literal(s) = &self.slots[p] {
+            // 符號：列出同一組的變體
+            let Some(group) = symbol_variants(s) else {
+                self.status = Some("這個符號沒有其他寫法".into());
+                return;
+            };
+            let selected = group.iter().position(|g| g == s).unwrap_or(0);
+            let list = group.iter().map(|g| Candidate { start: p, len: 1, word: g.to_string(), score: 0.0 }).collect();
+            self.cands = Some(CandState { list, selected, anchor: p, expanded: false });
+            return;
+        }
         let list = decoder::candidates_at(&self.slots, p, &self.model);
         if list.is_empty() {
             self.status = Some("這個位置沒有候選字".into());
@@ -594,6 +666,14 @@ impl Composer {
     fn pick(&mut self, c: Candidate) {
         self.cands = None;
         let (s, e) = (c.start, c.start + c.len);
+        if let Slot::Literal(_) = self.slots[s] {
+            // 換符號：直接改這一格（符號不參與學習）
+            self.slots[s] = Slot::Literal(c.word);
+            self.fixed.retain(|f| f.start != s);
+            self.path = self.decode_with(&self.fixed).segs;
+            self.cursor = e.min(self.slots.len());
+            return;
+        }
         // 選字時，選字位置之前的字維持原樣
         let prefix: Vec<Segment> = self.path.iter().filter(|x| x.end() <= s).cloned().collect();
         self.fixed.retain(|f| !f.overlaps(s, e));
@@ -650,6 +730,7 @@ impl Composer {
         self.path.clear();
         self.auto_changed.clear();
         self.cands = None;
+        self.replace = false;
     }
 
     /// 送出時學習：手動選的詞 +1，系統選而你接受的詞 +0.2；
@@ -709,6 +790,10 @@ impl Composer {
             }
             if i == n {
                 break;
+            }
+            if i == cursor_at && self.replacing() {
+                // 正在重打的音節取代這個打錯的音節，先不顯示它
+                continue;
             }
             let kind = match &self.slots[i] {
                 Slot::Invalid(_) => SpanKind::Invalid,
@@ -915,11 +1000,12 @@ mod tests {
     #[test]
     fn ctrl_symbols() {
         let mut c = fresh();
-        assert_eq!(c.process_key(Key::Ctrl(',')).commit.as_deref(), Some("，"));
-        assert_eq!(c.process_key(Key::Ctrl(':')).commit.as_deref(), Some("："));
+        // 符號先放進組字區，Enter 才送出
+        assert_eq!(c.process_key(Key::Ctrl(',')).commit, None);
+        assert_eq!(c.preedit().text(), "，");
+        assert_eq!(c.process_key(Key::Enter).commit.as_deref(), Some("，"));
         // 不認得的 Ctrl 組合交給應用程式
         assert!(!c.process_key(Key::Ctrl('c')).handled);
-        // 組字中：符號放進組字區
         typ(&mut c, "ji3");
         c.process_key(Key::Ctrl('.'));
         assert_eq!(c.preedit().text(), "我。");
@@ -927,8 +1013,53 @@ mod tests {
     }
 
     #[test]
-    fn punctuation_commits_directly_when_empty() {
+    fn symbol_variants_can_be_chosen() {
         let mut c = fresh();
-        assert_eq!(c.process_key(Key::Char('<')).commit.as_deref(), Some("，"));
+        typ(&mut c, "ji3");
+        c.process_key(Key::Char('<'));
+        assert_eq!(c.preedit().text(), "我，");
+        c.process_key(Key::Down);
+        let v = c.candidates().unwrap();
+        assert_eq!(v.items[0], "，");
+        assert!(v.items.contains(&"、".to_string()));
+        c.process_key(Key::Char('2'));
+        assert_eq!(c.preedit().text(), "我、");
+        assert_eq!(c.process_key(Key::Enter).commit.as_deref(), Some("我、"));
+    }
+
+    #[test]
+    fn retyping_before_typo_replaces_it() {
+        let mut c = fresh();
+        typ(&mut c, "ji31m4");
+        assert_eq!(c.preedit().text(), "我ㄅㄩˋ");
+        // 游標移到打錯的音節前面，重打一次就取代它
+        c.process_key(Key::Left);
+        typ(&mut c, "1j");
+        assert_eq!(c.preedit().text(), "我ㄅㄨ");
+        typ(&mut c, "4");
+        assert_eq!(c.preedit().text(), "我不");
+        // 打一半按 Esc：打錯的音節還在
+        let mut c = fresh();
+        typ(&mut c, "1m4");
+        c.process_key(Key::Home);
+        typ(&mut c, "1j");
+        c.process_key(Key::Esc);
+        assert_eq!(c.preedit().text(), "ㄅㄩˋ");
+    }
+
+    #[test]
+    fn toggle_mode_keeps_preedit() {
+        let mut c = fresh();
+        typ(&mut c, "ji3");
+        assert_eq!(c.process_key(Key::ToggleMode).commit, None);
+        assert_eq!(c.mode(), Mode::English);
+        typ(&mut c, "ok");
+        assert_eq!(c.preedit().text(), "我ok");
+        c.process_key(Key::ToggleMode);
+        typ(&mut c, "vu;3");
+        assert_eq!(c.process_key(Key::Enter).commit.as_deref(), Some("我ok想"));
+        // 英文模式、沒在組字：按鍵交給應用程式
+        c.process_key(Key::ToggleMode);
+        assert!(!c.process_key(Key::Char('a')).handled);
     }
 }
