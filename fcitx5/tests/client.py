@@ -186,6 +186,12 @@ typ("vu;3")
 key(ENTER)
 check("英文接在組字區裡一起送出", take(), "我ok想")
 
+typ("ji3")
+key(0x20)
+typ("vu;3")
+key(ENTER)
+check("注音打完按空白是空格", take(), "我 想")
+
 typ("ji3vu;3")
 call(ic, ICI, "FocusOut")
 check("換視窗時組字區自動送出", take(), "我想")

@@ -269,7 +269,7 @@ fn render(c: &Composer, committed: &str) -> R<()> {
     queue!(
         out,
         Print(format!(
-            "[{mode}] 順注試打 — Enter 送出｜↓/空白 選字｜←→ 移動｜Ctrl+符號 全形符號｜F2 中/英｜Ctrl+C 離開\r\n\r\n"
+            "[{mode}] 順注試打 — Enter 送出｜↓ 選字｜←→ 移動｜Ctrl+符號 全形符號｜F2 中/英｜Ctrl+C 離開\r\n\r\n"
         ))
     )?;
     let tail: String = {

@@ -327,7 +327,8 @@ impl Composer {
                     self.type_symbol(TONE1);
                     KeyResult::handled()
                 } else if !self.slots.is_empty() {
-                    self.open_candidates();
+                    // 注音打完再按空白就是空格（選字用 ↓），跟其他符號一樣先放進組字區
+                    self.insert_slot(Slot::Literal(" ".into()));
                     KeyResult::handled()
                 } else {
                     KeyResult::pass()
@@ -1045,6 +1046,20 @@ mod tests {
         typ(&mut c, "1j");
         c.process_key(Key::Esc);
         assert_eq!(c.preedit().text(), "ㄅㄩˋ");
+    }
+
+    #[test]
+    fn space_after_syllable_is_a_space() {
+        let mut c = fresh();
+        // 注音沒打完：空白是一聲
+        typ(&mut c, "ji3");
+        c.process_key(Key::Space);
+        assert!(c.candidates().is_none());
+        assert_eq!(c.preedit().text(), "我 ");
+        typ(&mut c, "vu;3");
+        assert_eq!(c.process_key(Key::Enter).commit.as_deref(), Some("我 想"));
+        // 沒在組字：空白交給應用程式
+        assert!(!c.process_key(Key::Space).handled);
     }
 
     #[test]
